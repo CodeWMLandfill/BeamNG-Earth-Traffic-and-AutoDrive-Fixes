@@ -38,7 +38,9 @@ ADDON_OPTION_IDS = (
     "beamng-earth-traffic-and-autod",
     "beamng-earth-traffic-and-autodrive-fixes",
 )
-ADDON_VERSION = "0.1.4"
+ADDON_VERSION = "0.1.5"
+SOURCE_MOD = "autodrive-fixes"
+_BRIDGE_STATES = frozenset({"active", "installed_disabled", "not_installed", "unknown"})
 EARTH_SUBDIRS = ("beamngearth", "beamngEarth")
 REPORTS_SUBDIR = "traffic_autodrive_reports"
 SHOT_FILENAMES = ("screenshot.jpg", "screenshot.jpeg", "screenshot.png")
@@ -49,7 +51,8 @@ _VERSION_RE = re.compile(r"^v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9]+)*)$")
 _FIXED_CHECK_LOCK = threading.Lock()
 _FIXED_CHECKED_KEYS = set()
 ALLOWED_KEYS = frozenset({
-    "addonId", "lat", "lon", "kind", "summary", "note", "earthVersion", "addonVersion",
+    "addonId", "sourceMod", "lat", "lon", "kind", "summary", "note", "earthVersion", "addonVersion",
+    "bridgeFixesInstalled", "bridgeFixesState", "bridgeFixesVersion",
     "headingDeg", "altM", "speedMs", "anchorId", "camera", "nearest", "screenshot",
     "drivingTelemetry", "loading_incomplete", "loading_reason", "experimentalFlags",
 })
@@ -352,6 +355,51 @@ def _prepare_screenshot_data_url(shot_path):
     return None
 
 
+def _detect_bridge_fixes(raw, user_dir=None):
+    installed = raw.get("bridgeFixesInstalled") if isinstance(raw.get("bridgeFixesInstalled"), bool) else None
+    raw_state = raw.get("bridgeFixesState")
+    state = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip().lower() in _BRIDGE_STATES else None
+    raw_ver = raw.get("bridgeFixesVersion")
+    version = redact_paths(raw_ver.strip())[:64] if isinstance(raw_ver, str) and raw_ver.strip() else None
+
+    if installed is None and user_dir:
+        udir = Path(user_dir)
+        has_lua = any(
+            (udir / "mods" / "unpacked" / "beamng_earth" / "lua" / "ge" / "extensions" / sub / "bugreport.lua").is_file()
+            for sub in ("beamngEarth", "beamngearth")
+        )
+        installed = bool(has_lua)
+        if state is None:
+            if installed:
+                state = "active"
+                for s_rel in ("settings/beamngEarth.json", "settings/beamngearth.json"):
+                    sf = udir / s_rel
+                    if sf.is_file():
+                        try:
+                            doc = json.loads(sf.read_text(encoding="utf-8-sig"))
+                            if isinstance(doc, dict) and doc.get("applyBridgeRailFixes") is False:
+                                state = "installed_disabled"
+                        except Exception:
+                            pass
+                        break
+            else:
+                state = "not_installed"
+
+    if state is None:
+        if installed is True:
+            state = "active"
+        elif installed is False:
+            state = "not_installed"
+        else:
+            state = "unknown"
+    if installed is None:
+        if state in ("active", "installed_disabled"):
+            installed = True
+        elif state == "not_installed":
+            installed = False
+    return installed, state, version
+
+
 def build_payload(msg, shot_path=None, options=None, user_dir=None):
     """Build a Worker-compatible sanitized report dict from incoming Lua message."""
     raw = dict(msg.get("payload") or {})
@@ -365,12 +413,19 @@ def build_payload(msg, shot_path=None, options=None, user_dir=None):
         raise ValueError("Invalid coordinates")
     payload = {
         "addonId": ADDON_ID,
+        "sourceMod": SOURCE_MOD,
         "lat": round(lat, 6),
         "lon": round(lon, 6),
         "kind": kind,
         "summary": redact_paths(str(raw.get("summary") or f"In-game {kind} report @ {lat:.5f}, {lon:.5f}"))[:200],
         "addonVersion": ADDON_VERSION,
     }
+    bf_installed, bf_state, bf_version = _detect_bridge_fixes(raw, user_dir=user_dir)
+    if isinstance(bf_installed, bool):
+        payload["bridgeFixesInstalled"] = bf_installed
+    payload["bridgeFixesState"] = bf_state
+    if bf_version:
+        payload["bridgeFixesVersion"] = bf_version
     for key in ("note", "earthVersion", "anchorId", "loading_reason"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
@@ -623,6 +678,9 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
                     if "experimentalFlags" in cur_payload:
                         nearest["experimentalFlags"] = list(cur_payload["experimentalFlags"])
                         tags.append(f"[experimentalFlags: {', '.join(cur_payload['experimentalFlags'])}]")
+                    for bkey in ("sourceMod", "bridgeFixesInstalled", "bridgeFixesState", "bridgeFixesVersion"):
+                        if bkey in cur_payload:
+                            nearest[bkey] = cur_payload[bkey]
                 if unsupported_kind:
                     orig_kind = cur_payload["kind"]
                     nxt["kind"] = "road"

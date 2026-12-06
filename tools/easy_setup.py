@@ -525,10 +525,12 @@ def sync_unpacked_mods_on_install(
     apply_fixes=True,
     enable_reporter=False,
     patch_tier=patch_server.TIER_FULL_SOLVER,
+    pristine_mod_files=None,
 ):
     """Update <user_dir>/mods/unpacked/beamng_earth if present, backing up originals first."""
     payload_dir = Path(payload_dir)
     state_root = Path(state_root)
+    pristine_map = pristine_mod_files or {}
     synced_records = []
     target_mod_rels = (
         {(patch_server.MOD_MARKER_FILE.removeprefix("mod/beamng_earth/"), patch_server.MOD_MARKER_FILE)}
@@ -553,14 +555,21 @@ def sync_unpacked_mods_on_install(
             dest = mod_root / short_rel
             bfile = bdir / short_rel
             meta_file = bdir / f"{short_rel}.meta.json"
-            if not meta_file.is_file():
-                existed = dest.is_file()
+            pristine_b = pristine_map.get(full_rel)
+            cur_raw = dest.read_bytes() if dest.is_file() else None
+            cur_is_pristine = bool(cur_raw is not None and not patch_server._has_taf_mod_changes(full_rel, cur_raw))
+            bak_raw = bfile.read_bytes() if bfile.is_file() else None
+            bak_stale = bool(bak_raw is not None and patch_server._has_taf_mod_changes(full_rel, bak_raw))
+            if not meta_file.is_file() or (pristine_b is not None and (bak_raw is None or bak_stale)):
+                src_backup = cur_raw if cur_is_pristine else pristine_b
+                existed = src_backup is not None or dest.is_file()
                 orig_sha = ""
-                if existed:
+                if src_backup is not None:
                     bfile.parent.mkdir(parents=True, exist_ok=True)
-                    raw = dest.read_bytes()
-                    bfile.write_bytes(raw)
-                    orig_sha = patch_server.sha256_bytes(raw)
+                    bfile.write_bytes(src_backup)
+                    orig_sha = patch_server.sha256_bytes(src_backup)
+                    bak_raw = src_backup
+                    bak_stale = False
                 meta_file.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_json(
                     meta_file,
@@ -572,7 +581,7 @@ def sync_unpacked_mods_on_install(
             if apply_fixes or enable_reporter:
                 src = payload_dir / full_rel
                 if src.is_file():
-                    upstream_b = bfile.read_bytes() if bfile.is_file() else (dest.read_bytes() if dest.is_file() else None)
+                    upstream_b = bak_raw if (bak_raw is not None and not bak_stale) else (pristine_b if pristine_b is not None else cur_raw)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(
                         patch_server._patched_mod_bytes(
@@ -967,6 +976,7 @@ def perform_install(
     )
 
     discovered_udirs = list(user_dirs) if user_dirs is not None else discover_beamng_user_dirs(local_appdata=local_appdata)
+    pristine_mod_files = patch_server.extract_pristine_mod_files_from_target(target)
     synced_mods = sync_unpacked_mods_on_install(
         discovered_udirs,
         payload_dir,
@@ -974,6 +984,7 @@ def perform_install(
         apply_fixes=apply_fixes,
         enable_reporter=eff_reporter,
         patch_tier=record.get("patchTier", patch_server.TIER_FULL_SOLVER),
+        pristine_mod_files=pristine_mod_files,
     )
     patch_server.sync_discovered_user_mods(
         payload_dir,
@@ -983,6 +994,8 @@ def perform_install(
         apply_fixes=apply_fixes,
         enable_reporter=eff_reporter,
         patch_tier=record.get("patchTier", patch_server.TIER_FULL_SOLVER),
+        target=target,
+        pristine_mod_files=pristine_mod_files,
     )
 
     receipt_path = state_root / RECEIPT_FILENAME

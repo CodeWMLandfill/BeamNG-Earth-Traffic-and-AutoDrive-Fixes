@@ -1,0 +1,166 @@
+name: Upstream BeamNG.Earth Compatibility Watch
+
+on:
+  schedule:
+    - cron: "15 */2 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "payload/**"
+      - "resources/**"
+      - "tools/**"
+      - ".github/workflows/upstream-compat.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-upstream-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LuaJIT test runner dependency
+        run: python -m pip install lupa
+
+      - name: Run Python syntax or unit tests
+        shell: pwsh
+        run: |
+          if (Test-Path tests) {
+            python -m unittest discover -s tests -v
+          } else {
+            python -m py_compile resources/patch_server.py tools/easy_setup.py companion_template.py
+          }
+
+      - name: Resolve latest beta and latest dev.* TecnaGamer/BeamNG.Earth releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probeDir = Join-Path $env:RUNNER_TEMP "bnge_upstream_probe"
+          if (Test-Path -LiteralPath $probeDir) {
+              Remove-Item -LiteralPath $probeDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $probeDir | Out-Null
+
+          $relsJson = gh api "repos/TecnaGamer/BeamNG.Earth/releases?per_page=20"
+          $rels = $relsJson | ConvertFrom-Json | Where-Object { -not $_.draft }
+
+          $betaRel = $rels | Where-Object {
+              (-not $_.prerelease) -and ($_.assets | Where-Object { $_.name -like "*.exe" })
+          } | Select-Object -First 1
+
+          $devRel = $rels | Where-Object {
+              ($_.tag_name -match '\.dev\.\d+$') -and ($_.assets | Where-Object { $_.name -like "*.exe" })
+          } | Select-Object -First 1
+
+          $targets = @()
+          foreach ($rel in @($betaRel, $devRel)) {
+              if ($null -eq $rel) { continue }
+              if ($targets | Where-Object { $_.tag -eq $rel.tag_name }) { continue }
+              $tagDir = Join-Path $probeDir $rel.tag_name
+              New-Item -ItemType Directory -Path $tagDir | Out-Null
+              gh release download $rel.tag_name -R TecnaGamer/BeamNG.Earth -p "*.exe" -D $tagDir
+              $exe = Get-ChildItem -LiteralPath $tagDir -Filter "*.exe" | Select-Object -First 1
+              if (-not $exe) {
+                  throw "No Windows .exe asset found in TecnaGamer/BeamNG.Earth release $($rel.tag_name)."
+              }
+              Write-Host "Downloaded $($rel.tag_name): $($exe.Name) ($($exe.Length) bytes)"
+              $targets += [PSCustomObject]@{ tag = $rel.tag_name; exe = $exe.FullName }
+          }
+          if ($targets.Count -eq 0) {
+              throw "Could not resolve any TecnaGamer/BeamNG.Earth Windows .exe releases."
+          }
+          $manifestPath = Join-Path $probeDir "targets.json"
+          $targets | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+          "UPSTREAM_TARGETS_JSON=$manifestPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Probe CArchive, PYZ, LuaJIT syntax, and byte-exact SHA-256 restore on beta and dev.*
+        shell: pwsh
+        run: |
+          python -c @"
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          import zlib
+          from lupa import luajit21
+
+          sys.path.insert(0, 'resources')
+          import patch_server
+
+          lua = luajit21.LuaRuntime()
+          check_lua = lua.eval(
+              'function(src, name) local fn, err = loadstring(src, name); '
+              'if fn then return true, "" else return false, tostring(err) end end'
+          )
+
+          raw_targets = json.loads(Path(r'''$env:UPSTREAM_TARGETS_JSON''').read_text(encoding='utf-8-sig'))
+          targets = raw_targets if isinstance(raw_targets, list) else [raw_targets]
+          for item in targets:
+              tag = item['tag']
+              exe = Path(item['exe'])
+              orig_bytes = exe.read_bytes()
+              orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+              print(f'=== Testing {exe.name} (tag={tag}, sha256={orig_sha}) ===')
+
+              info = patch_server.inspect_target(exe)
+              print('Inspect result:', json.dumps(info, indent=2))
+              if not info['compatible']:
+                  raise SystemExit(f'Upstream executable incompatible ({tag}): {info[\"reason\"]}')
+
+              _s0, _t0, _c0, _p0, _l0, e0 = patch_server.archive_entries(orig_bytes)
+              pyz0 = [e for e in e0 if e[5] == b'z'][0]
+              pyz0_raw = orig_bytes[_s0 + pyz0[1]:_s0 + pyz0[1] + pyz0[2]]
+              pyz0_sha = hashlib.sha256(pyz0_raw).hexdigest()
+              pyz0_data = zlib.decompress(pyz0_raw) if pyz0[4] else pyz0_raw
+              _o0, _m0, toc0 = patch_server._read_pyz_toc(pyz0_data)
+              for req_mod in patch_server.REQUIRED_UPSTREAM_MODULES:
+                  assert req_mod in toc0, f'Missing PYZ module {req_mod} in {tag}'
+
+              applied = patch_server.install_target(exe, Path('payload'), apply_immediately=True)
+              assert applied['state'] == 'installed', applied
+
+              patched_bytes = exe.read_bytes()
+              start, _toff, _cpos, _py, _lib, entries = patch_server.archive_entries(patched_bytes)
+              emap = {e[7]: e for e in entries}
+              lua_checked = 0
+              for rel in list(patch_server.MOD_FILES) + [patch_server.MOD_SCRIPT_LUA]:
+                  win_k = rel.replace('/', '\\')
+                  assert win_k in emap, f'Missing patched CArchive entry ({tag}): {win_k}'
+                  e = emap[win_k]
+                  raw = patched_bytes[start + e[1]:start + e[1] + e[2]]
+                  body = zlib.decompress(raw) if e[4] else raw
+                  if rel == patch_server.MOD_MARKER_FILE:
+                      assert patch_server.MARKER.encode('ascii') in body
+                  if rel.endswith('.lua'):
+                      ok, err = check_lua(body.decode('utf-8'), rel)
+                      assert ok, f'LuaJIT syntax error in {rel} ({tag}): {err}'
+                      lua_checked += 1
+
+              pyz1 = [e for e in entries if e[5] == b'z'][0]
+              pyz1_sha = hashlib.sha256(patched_bytes[start + pyz1[1]:start + pyz1[1] + pyz1[2]]).hexdigest()
+              assert pyz0_sha == pyz1_sha, f'PYZ archive must remain untouched by mod-only patch ({tag})'
+
+              restored = patch_server.restore_target(exe, cleanup=True)
+              assert restored['state'] == 'restored', restored
+              after_sha = hashlib.sha256(exe.read_bytes()).hexdigest()
+              assert after_sha == orig_sha, f'SHA-256 mismatch after restore ({tag}): {after_sha} != {orig_sha}'
+              assert not exe.with_name(exe.name + f'.{patch_server.TAG}.original').exists()
+              assert not exe.with_name(exe.name + f'.{patch_server.TAG}.json').exists()
+              print(f'PASS ({tag}): CArchive + PYZ + {lua_checked} LuaJIT files + exact SHA-256 restore succeeded.')
+          "@
+
+      - name: Clean temporary upstream executable directory
+        if: always()
+        shell: pwsh
+        run: |
+          $probeDir = Join-Path $env:RUNNER_TEMP "bnge_upstream_probe"
+          if (Test-Path -LiteralPath $probeDir) {
+              Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
+          }

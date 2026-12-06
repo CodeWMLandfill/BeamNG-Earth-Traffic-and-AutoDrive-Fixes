@@ -5,7 +5,8 @@ local M = {}
 
 M.LEVEL_ID = 'beamng_earth'
 M.ADDON_ID = 'beamng-earth-autodrive-fixes'
-M.ADDON_VERSION = '0.1.4'
+M.SOURCE_MOD = 'autodrive-fixes'
+M.ADDON_VERSION = '0.1.5'
 M.DIR = 'beamngEarth/traffic_autodrive_reports/'
 M.POLL_TIMEOUT_S = 22
 M.FIX_NOTIFY_SETTLE_S = 3.0
@@ -240,6 +241,42 @@ local function inspectLoadingState(core, stStatus, anchorId)
 end
 
 M._inspectLoadingState = inspectLoadingState
+
+local function detectBridgeFixes()
+  local hasFile = (FS and type(FS.fileExists) == 'function'
+    and FS:fileExists('/lua/ge/extensions/beamngEarth/bugreport.lua')) and true or false
+  local exts = rawget(_G, 'extensions')
+  local pkg = rawget(_G, 'package')
+  local loaded = pkg and type(pkg.loaded) == 'table' and pkg.loaded['beamngEarth/bugreport'] or nil
+  local brf = rawget(_G, 'beamngEarth_bugreport')
+    or (type(exts) == 'table' and exts.beamngEarth_bugreport)
+    or loaded
+  if type(brf) ~= 'table' and hasFile then
+    local okB, modB = pcall(require, 'beamngEarth/bugreport')
+    if okB and type(modB) == 'table' then brf = modB end
+  end
+  local installed = (type(brf) == 'table' or hasFile) and true or false
+  local state = installed and 'active' or 'not_installed'
+  if installed then
+    local api = rawget(_G, 'beamngEarth_api')
+    if api and type(api.addonOptions) == 'function' then
+      local okO, bOpts = pcall(api.addonOptions, 'beamng-earth-bridge-rail-fixes')
+      if okO and type(bOpts) == 'table' and bOpts.applyBridgeRailFixes == false then
+        state = 'installed_disabled'
+      end
+    end
+  end
+  local ver = nil
+  if type(brf) == 'table' then
+    local rawVer = brf.ADDON_VERSION or brf.VERSION or brf.version
+    if type(rawVer) == 'string' and rawVer ~= '' then
+      ver = rawVer:sub(1, 64)
+    end
+  end
+  return installed, state, ver
+end
+
+M._detectBridgeFixes = detectBridgeFixes
 
 -- Collect anonymized driving, autodrive, road-edge, tune, overtake, and nearby-traffic snapshot.
 -- Never includes vehicle IDs, model names, license plates, or filesystem paths.
@@ -696,6 +733,7 @@ function M.captureSilent()
   end
 
   local drivingTelemetry = collectDrivingTelemetry(veh)
+  local bfInstalled, bfState, bfVersion = detectBridgeFixes()
 
   seq = seq + 1
   local kind = sanitizeCategory(opts.reportCategory)
@@ -738,6 +776,7 @@ function M.captureSilent()
 
   local payload = {
     addonId = M.ADDON_ID,
+    sourceMod = M.SOURCE_MOD,
     lat = lat,
     lon = lon,
     kind = kind,
@@ -745,6 +784,9 @@ function M.captureSilent()
     note = noteText,
     earthVersion = earthVer or (core and core.MOD_VERSION) or nil,
     addonVersion = M.ADDON_VERSION,
+    bridgeFixesInstalled = bfInstalled,
+    bridgeFixesState = bfState,
+    bridgeFixesVersion = bfVersion,
     headingDeg = headingDeg,
     altM = altM,
     speedMs = speedMs,

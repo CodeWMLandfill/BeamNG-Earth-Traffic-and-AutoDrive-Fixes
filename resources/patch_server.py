@@ -27,15 +27,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 import zlib
 
 TAG = "earthAutodriveFixes"
-MARKER = "EARTH_AUTODRIVE_FIXES_0_1_4"
+MARKER = "EARTH_AUTODRIVE_FIXES_0_1_5"
 MARKER_PREFIX = b"EARTH_AUTODRIVE_FIXES_"
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 MIN_SUPPORTED_EARTH_VERSION = "v1.9.1-beta.dev.424"
 TIER_FULL_SOLVER = "full_solver"
 TIER_CLIENT_AND_REPORTER = "client_and_reporter"
@@ -151,6 +152,100 @@ def _has_taf_marker(raw_bytes):
     return bool(raw_bytes and (MARKER.encode("ascii") in raw_bytes or MARKER_PREFIX in raw_bytes))
 
 
+def _has_taf_mod_changes(rel, raw_bytes):
+    if not raw_bytes:
+        return False
+    if _has_taf_marker(raw_bytes):
+        return True
+    if rel == MOD_SETTINGS_LUA and b"function M.autodriveTune" in raw_bytes:
+        return True
+    if rel == MOD_EARTHMAP_VUE and (
+        b"TAF_TUNE_BTN_START" in raw_bytes
+        or (b"tuneOpen" in raw_bytes and b"sendTune" in raw_bytes)
+    ):
+        return True
+    if rel == MOD_EARTHMAP3D_VUE and (
+        b"TAF_TUNE3D_BTN_START" in raw_bytes
+        or (b"tuneOpen" in raw_bytes and b"sendTune" in raw_bytes)
+    ):
+        return True
+    return False
+
+
+def extract_pristine_mod_files_from_target(target):
+    """Extract pristine upstream MOD_FILES bytes from target (.original backup, _taf_orig_mods.zlib, or CArchive/source)."""
+    out = {}
+    if not target:
+        return out
+    try:
+        resolved, mode = _resolve_target_path(target)
+    except Exception:
+        return out
+
+    if mode == "source":
+        bdir = resolved / f".{TAG}" / "backups"
+        for rel in MOD_FILES:
+            bf = bdir / rel
+            if bf.is_file():
+                raw = bf.read_bytes()
+                if not _has_taf_mod_changes(rel, raw):
+                    out[rel] = raw
+                    continue
+            sf = resolved / rel
+            if sf.is_file():
+                raw = sf.read_bytes()
+                if not _has_taf_mod_changes(rel, raw):
+                    out[rel] = raw
+        return out
+
+    if mode == "exe":
+        # 1. Prefer verified external .original backup exe if present
+        backup_exe = resolved.with_name(resolved.name + f".{TAG}.original")
+        for cand_path in (backup_exe, resolved):
+            if not cand_path.is_file():
+                continue
+            try:
+                blob = cand_path.read_bytes()
+                c_start, _t, _c, _p, _l, c_entries = archive_entries(blob)
+                cmap = {e[7]: e for e in c_entries}
+                # Check embedded _taf_orig_mods.zlib first
+                emb_ent = cmap.get(TAF_CARCHIVE_BACKUP_KEY)
+                if emb_ent is not None:
+                    try:
+                        emb_doc = json.loads(zlib.decompress(_read_entry_bytes(blob, c_start, emb_ent)).decode("utf-8"))
+                        for rel, b64 in (emb_doc.get("mods") or {}).items():
+                            if rel not in out and isinstance(b64, str):
+                                raw = base64.b64decode(b64.encode("ascii"))
+                                if not _has_taf_mod_changes(rel, raw):
+                                    out[rel] = raw
+                    except Exception:
+                        pass
+                # Fill any remaining from clean CArchive entries
+                for rel in MOD_FILES:
+                    if rel in out:
+                        continue
+                    ent = cmap.get(_carchive_key(cmap, rel))
+                    if ent is not None:
+                        raw = _read_entry_bytes(blob, c_start, ent)
+                        if not _has_taf_mod_changes(rel, raw):
+                            out[rel] = raw
+            except Exception:
+                continue
+        return out
+    return out
+
+
+def _unpatch_taf_mod_bytes(rel, raw_bytes):
+    cleaned = _strip_existing_taf_marker_lines(raw_bytes)
+    if rel == MOD_SETTINGS_LUA:
+        cleaned = unpatch_settings_lua_bytes(cleaned)
+    elif rel == MOD_EARTHMAP_VUE:
+        cleaned = unpatch_earthmap_vue_bytes(cleaned)
+    elif rel == MOD_EARTHMAP3D_VUE:
+        cleaned = unpatch_earthmap3d_vue_bytes(cleaned)
+    return cleaned
+
+
 def _pack_entry_name(name):
     raw_name = name.encode("utf-8") + b"\x00"
     total = (ENTRY.size + len(raw_name) + 15) & ~15
@@ -225,13 +320,14 @@ M.SCHEMA.autodriveSpeedMph = M.SCHEMA.autodriveSpeedMph or { kind = 'number', de
 M.SCHEMA.autodriveAggression = M.SCHEMA.autodriveAggression or { kind = 'number', default = 0.42, min = 0.25, max = 0.85, label = 'Autodrive aggression' }
 M.SCHEMA.autodrivePass = M.SCHEMA.autodrivePass or { kind = 'bool', default = true, label = 'Autodrive pass slow cars' }
 M.SCHEMA.autodriveAwareness = M.SCHEMA.autodriveAwareness or { kind = 'number', default = 0.35, min = 0.20, max = 0.65, label = 'Autodrive avoidance margin' }
+local _taf_had_avoid = M.SCHEMA.routeAvoidHighways ~= nil
 M.SCHEMA.routeAvoidHighways = M.SCHEMA.routeAvoidHighways or { kind = 'bool', default = false, label = 'Avoid highways' }
 if type(M.HIDDEN) == 'table' then
   M.HIDDEN.autodriveSpeedMph = true
   M.HIDDEN.autodriveAggression = true
   M.HIDDEN.autodrivePass = true
   M.HIDDEN.autodriveAwareness = true
-  M.HIDDEN.routeAvoidHighways = true
+  if not _taf_had_avoid then M.HIDDEN.routeAvoidHighways = true end
 end
 M.MPH_TO_MS = M.MPH_TO_MS or 0.44704
 M.AUTODRIVE_PRESETS = M.AUTODRIVE_PRESETS or {
@@ -440,6 +536,304 @@ def patch_settings_lua_bytes(upstream_bytes, payload_bytes):
     return merged.encode("utf-8")
 
 
+_EARTHMAP_TUNE_BTN = """<!-- TAF_TUNE_BTN_START -->
+        <button class="map-btn small" :class="{ on: tuneOpen }" @click="tuneOpen = !tuneOpen" @mousedown.stop
+                :title="'Autodrive tune: ' + tuneLabel">Tune ({{ tuneLabel }})</button>
+<!-- TAF_TUNE_BTN_END -->"""
+
+_EARTHMAP_TUNE_PANEL = """<!-- TAF_TUNE_PANEL_START -->
+      <div v-if="tuneOpen" class="tune-panel" @mousedown.stop @pointerdown.stop @wheel.stop>
+        <label class="tune-row">
+          <span>Speed</span>
+          <input type="range" min="0" max="140" step="5" :value="tune.speedMph" aria-label="Autodrive speed"
+                 @input="onTuneSpeed" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+          <span class="tune-val">{{ tuneLabel }}</span>
+        </label>
+        <label class="tune-row">
+          <span>Aggression</span>
+          <input type="range" min="0.25" max="0.85" step="0.05" :value="tune.aggression" aria-label="Autodrive aggression"
+                 @input="onTuneAggression" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+          <span class="tune-val">{{ tune.aggression.toFixed(2) }}</span>
+        </label>
+        <label class="tune-row">
+          <span>Avoidance Margin</span>
+          <input type="range" min="0.20" max="0.65" step="0.05" :value="tune.awareness" aria-label="Avoidance margin"
+                 @input="onTuneAwareness" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+          <span class="tune-val">{{ tune.awareness.toFixed(2) }}</span>
+        </label>
+        <div class="tune-row">
+          <span>Pass Slow Cars</span>
+          <button class="map-btn small" :class="{ primary: tune.pass }" @click="onTunePass(!tune.pass)" @mousedown.stop>
+            {{ tune.pass ? "On" : "Off" }}
+          </button>
+        </div>
+        <div class="tune-presets" @mousedown.stop @pointerdown.stop @wheel.stop>
+          <button class="map-btn small" @click="applyTunePreset('calm')" @mousedown.stop>Calm</button>
+          <button class="map-btn small" @click="applyTunePreset('cruiser')" @mousedown.stop>Cruiser</button>
+          <button class="map-btn small" @click="applyTunePreset('sport')" @mousedown.stop>Sport</button>
+        </div>
+      </div>
+<!-- TAF_TUNE_PANEL_END -->"""
+
+_EARTHMAP_TUNE_JS = """/* TAF_TUNE_JS_START */
+const tuneOpen = ref(false)
+const tuneDragging = ref(false)
+const tune = computed(() => {
+  const t = state.value.gps && state.value.gps.tune
+  return {
+    speedMph: t && t.speedMph != null ? Number(t.speedMph) : 0,
+    aggression: t && t.aggression != null ? Number(t.aggression) : 0.42,
+    pass: t ? t.pass !== false : true,
+    awareness: t && t.awareness != null ? Number(t.awareness) : 0.35,
+  }
+})
+const tuneLabel = computed(() => {
+  const mph = tune.value.speedMph
+  if (mph >= 140) return "Uncapped"
+  if (mph <= 0) return "Legal"
+  return `${Math.round(mph)} mph`
+})
+function beginTuneDrag() {
+  tuneDragging.value = true
+  window.addEventListener("pointerup", endTuneDrag, { once: true })
+  window.addEventListener("pointercancel", endTuneDrag, { once: true })
+}
+function endTuneDrag() { tuneDragging.value = false }
+function snapSpeedMph(raw) {
+  const n = Math.round(Number(raw))
+  if (!Number.isFinite(n) || n <= 0) return 0
+  if (n >= 140) return 140
+  if (n < 45) return 45
+  return n
+}
+function snapCoef(raw, min, max, step) {
+  const n = Math.min(max, Math.max(min, Number(raw)))
+  if (!Number.isFinite(n)) return min
+  const k = Math.round((n - min) / step)
+  return Math.round((min + k * step) * 100) / 100
+}
+function tuneLua(patch) {
+  if (patch.preset) {
+    if (patch.preset !== "calm" && patch.preset !== "cruiser" && patch.preset !== "sport") return null
+    return `{preset="${patch.preset}"}`
+  }
+  const bits = []
+  if (patch.speedMph != null && Number.isFinite(patch.speedMph)) bits.push(`speedMph=${Math.round(patch.speedMph)}`)
+  if (patch.aggression != null && Number.isFinite(patch.aggression)) bits.push(`aggression=${patch.aggression.toFixed(2)}`)
+  if (patch.awareness != null && Number.isFinite(patch.awareness)) bits.push(`awareness=${patch.awareness.toFixed(2)}`)
+  if (patch.pass != null) bits.push(`pass=${patch.pass ? "true" : "false"}`)
+  return bits.length ? `{${bits.join(",")}}` : null
+}
+function mergeTune(patch) {
+  const gps = state.value.gps
+  if (!gps) return
+  const cur = gps.tune || { speedMph: 0, aggression: 0.42, pass: true, awareness: 0.35 }
+  state.value = { ...state.value, gps: { ...gps, tune: { ...cur, ...patch } } }
+}
+const TUNE_PRESETS = {
+  calm: { speedMph: 0, aggression: 0.32, pass: true },
+  cruiser: { speedMph: 80, aggression: 0.42, pass: true },
+  sport: { speedMph: 95, aggression: 0.58, pass: true },
+}
+function sendTune(patch) {
+  const body = tuneLua(patch)
+  if (!body) return
+  mergeTune(patch.preset ? (TUNE_PRESETS[patch.preset] || {}) : patch)
+  engineLua(`beamngEarth_settings and beamngEarth_settings.uiGpsAutodriveTune(${body}) or nil`, r => {
+    if (!r || !r.ok || !state.value.gps) return
+    if (tuneDragging.value) return
+    state.value = { ...state.value, gps: { ...state.value.gps, autodrive: r.autodrive, autodriveMode: r.autodriveMode, tune: r.tune || state.value.gps.tune } }
+  })
+}
+function onTuneSpeed(e) {
+  const speedMph = snapSpeedMph(e.target.value)
+  e.target.value = String(speedMph)
+  sendTune({ speedMph })
+}
+function onTuneAggression(e) {
+  const aggression = snapCoef(e.target.value, 0.25, 0.85, 0.05)
+  e.target.value = String(aggression)
+  sendTune({ aggression })
+}
+function onTuneAwareness(e) {
+  const awareness = snapCoef(e.target.value, 0.20, 0.65, 0.05)
+  e.target.value = String(awareness)
+  sendTune({ awareness })
+}
+function onTunePass(pass) { sendTune({ pass: pass === true }) }
+function applyTunePreset(preset) { sendTune({ preset }) }
+/* TAF_TUNE_JS_END */
+"""
+
+_EARTHMAP_TUNE_CSS = """/* TAF_TUNE_CSS_START */
+.gps-chip-row { flex-wrap: wrap; }
+.tune-panel { display: flex; flex-direction: column; gap: 4px; min-width: 300px; padding: 2px 4px 4px; cursor: default; }
+.tune-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #c8d2dc; }
+.tune-row > span:first-child { width: 108px; flex-shrink: 0; }
+.tune-val { width: 72px; text-align: right; color: #9fd3ff; font-variant-numeric: tabular-nums; }
+.tune-row input[type="range"] { flex: 1; min-width: 90px; accent-color: #e0761c; }
+.tune-presets { display: flex; gap: 4px; }
+/* TAF_TUNE_CSS_END */"""
+
+_EARTHMAP3D_TUNE_BTN = """<!-- TAF_TUNE3D_BTN_START -->
+          <button class="map-btn small" :class="{ on: tuneOpen }" @click="tuneOpen = !tuneOpen" @mousedown.stop
+                  :title="'Autodrive tune: ' + tuneLabel">Tune ({{ tuneLabel }})</button>
+<!-- TAF_TUNE3D_BTN_END -->"""
+
+_EARTHMAP3D_TUNE_PANEL = """<!-- TAF_TUNE3D_PANEL_START -->
+        <div v-if="tuneOpen" class="tune-panel" @mousedown.stop @pointerdown.stop @wheel.stop>
+          <label class="tune-row">
+            <span>Speed</span>
+            <input type="range" min="0" max="140" step="5" :value="tune.speedMph" aria-label="Autodrive speed"
+                   @input="onTuneSpeed" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+            <span class="tune-val">{{ tuneLabel }}</span>
+          </label>
+          <label class="tune-row">
+            <span>Aggression</span>
+            <input type="range" min="0.25" max="0.85" step="0.05" :value="tune.aggression" aria-label="Autodrive aggression"
+                   @input="onTuneAggression" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+            <span class="tune-val">{{ tune.aggression.toFixed(2) }}</span>
+          </label>
+          <label class="tune-row">
+            <span>Avoidance Margin</span>
+            <input type="range" min="0.20" max="0.65" step="0.05" :value="tune.awareness" aria-label="Avoidance margin"
+                   @input="onTuneAwareness" @mousedown.stop @pointerdown.stop="beginTuneDrag" @wheel.stop />
+            <span class="tune-val">{{ tune.awareness.toFixed(2) }}</span>
+          </label>
+          <div class="tune-row">
+            <span>Pass Slow Cars</span>
+            <button class="map-btn small" :class="{ primary: tune.pass }" @click="onTunePass(!tune.pass)" @mousedown.stop>
+              {{ tune.pass ? "On" : "Off" }}
+            </button>
+          </div>
+          <div class="tune-presets" @mousedown.stop @pointerdown.stop @wheel.stop>
+            <button class="map-btn small" @click="applyTunePreset('calm')" @mousedown.stop>Calm</button>
+            <button class="map-btn small" @click="applyTunePreset('cruiser')" @mousedown.stop>Cruiser</button>
+            <button class="map-btn small" @click="applyTunePreset('sport')" @mousedown.stop>Sport</button>
+          </div>
+        </div>
+<!-- TAF_TUNE3D_PANEL_END -->"""
+
+_EARTHMAP3D_TUNE_JS = _EARTHMAP_TUNE_JS.replace("state.value", "ms.value")
+
+
+def _strip_marker_block(text, start_tag, end_tag, extra_nl=False):
+    pat = re.compile(re.escape(start_tag) + r".*?" + re.escape(end_tag) + (r"\n?" if extra_nl else r""), re.DOTALL)
+    return pat.sub("", text, count=1)
+
+
+def unpatch_earthmap_vue_bytes(raw_bytes):
+    if not raw_bytes or b"TAF_TUNE_BTN_START" not in raw_bytes:
+        return raw_bytes
+    text = raw_bytes.decode("utf-8-sig")
+    crlf = "\r\n" in text
+    norm = text.replace("\r\n", "\n")
+    norm = _strip_marker_block(norm, "\n<!-- TAF_TUNE_BTN_START -->", "<!-- TAF_TUNE_BTN_END -->", False)
+    norm = _strip_marker_block(norm, "\n<!-- TAF_TUNE_PANEL_START -->", "<!-- TAF_TUNE_PANEL_END -->", False)
+    norm = _strip_marker_block(norm, "/* TAF_TUNE_JS_START */", "/* TAF_TUNE_JS_END */\n", False)
+    norm = _strip_marker_block(norm, "\n/* TAF_TUNE_CSS_START */", "/* TAF_TUNE_CSS_END */", False)
+    norm = norm.replace(
+        "state.value = { ...state.value, gps: state.value.gps && { ...state.value.gps, autodrive: r.autodrive, autodriveMode: r.autodriveMode, tune: r.tune || (state.value.gps && state.value.gps.tune) } }",
+        "state.value = { ...state.value, gps: state.value.gps && { ...state.value.gps, autodrive: r.autodrive } }",
+    )
+    if crlf:
+        norm = norm.replace("\n", "\r\n")
+    return norm.encode("utf-8")
+
+
+def patch_earthmap_vue_bytes(upstream_bytes, payload_bytes):
+    """Preserve upstream EarthMap.vue features while surgically injecting Tune UI/JS/CSS."""
+    if not upstream_bytes or b"function setAutodrive(on)" not in upstream_bytes:
+        return payload_bytes
+    base_bytes = unpatch_earthmap_vue_bytes(upstream_bytes)
+    if b"tuneOpen" in base_bytes and b"sendTune" in base_bytes:
+        return base_bytes
+    text = base_bytes.decode("utf-8-sig")
+    crlf = "\r\n" in text
+    norm = text.replace("\r\n", "\n")
+    m_btn = re.search(
+        r'(<button\b[^>]*:class="\{\s*primary:\s*state\.gps\.autodrive\s*\}"[^>]*>.*?</button>)',
+        norm,
+        re.DOTALL,
+    )
+    m_clear = re.search(r'(\n\s*<button\b[^>]*@click="clearGps"[^>]*>.*?</button>\n\s*</div>)', norm, re.DOTALL)
+    m_css = re.search(r'(\.gps-chip-row\s*\{[^}]*\})', norm)
+    old_state = "state.value = { ...state.value, gps: state.value.gps && { ...state.value.gps, autodrive: r.autodrive } }"
+    if not (m_btn and m_clear and m_css and "function setAutodrive(on) {" in norm and old_state in norm):
+        return payload_bytes
+    norm = norm[:m_btn.end(1)] + "\n" + _EARTHMAP_TUNE_BTN + norm[m_btn.end(1):]
+    m_clear = re.search(r'(\n\s*<button\b[^>]*@click="clearGps"[^>]*>.*?</button>\n\s*</div>)', norm, re.DOTALL)
+    norm = norm[:m_clear.end(1)] + "\n" + _EARTHMAP_TUNE_PANEL + norm[m_clear.end(1):]
+    idx_js = norm.find("function setAutodrive(on) {")
+    norm = norm[:idx_js] + _EARTHMAP_TUNE_JS + norm[idx_js:]
+    norm = norm.replace(
+        old_state,
+        "state.value = { ...state.value, gps: state.value.gps && { ...state.value.gps, autodrive: r.autodrive, autodriveMode: r.autodriveMode, tune: r.tune || (state.value.gps && state.value.gps.tune) } }",
+        1,
+    )
+    m_css = re.search(r'(\.gps-chip-row\s*\{[^}]*\})', norm)
+    norm = norm[:m_css.end(1)] + "\n" + _EARTHMAP_TUNE_CSS + norm[m_css.end(1):]
+    if crlf:
+        norm = norm.replace("\n", "\r\n")
+    return norm.encode("utf-8")
+
+
+def unpatch_earthmap3d_vue_bytes(raw_bytes):
+    if not raw_bytes or b"TAF_TUNE3D_BTN_START" not in raw_bytes:
+        return raw_bytes
+    text = raw_bytes.decode("utf-8-sig")
+    crlf = "\r\n" in text
+    norm = text.replace("\r\n", "\n")
+    norm = _strip_marker_block(norm, "\n<!-- TAF_TUNE3D_BTN_START -->", "<!-- TAF_TUNE3D_BTN_END -->", False)
+    norm = _strip_marker_block(norm, "\n<!-- TAF_TUNE3D_PANEL_START -->", "<!-- TAF_TUNE3D_PANEL_END -->", False)
+    norm = _strip_marker_block(norm, "/* TAF_TUNE_JS_START */", "/* TAF_TUNE_JS_END */\n", False)
+    norm = _strip_marker_block(norm, "\n/* TAF_TUNE_CSS_START */", "/* TAF_TUNE_CSS_END */", False)
+    norm = norm.replace(
+        "ms.value = { ...ms.value, gps: ms.value.gps && { ...ms.value.gps, autodrive: r.autodrive, autodriveMode: r.autodriveMode, tune: r.tune || (ms.value.gps && ms.value.gps.tune) } }",
+        "ms.value = { ...ms.value, gps: ms.value.gps && { ...ms.value.gps, autodrive: r.autodrive } }",
+    )
+    if crlf:
+        norm = norm.replace("\n", "\r\n")
+    return norm.encode("utf-8")
+
+
+def patch_earthmap3d_vue_bytes(upstream_bytes, payload_bytes):
+    """Preserve upstream EarthMap3d.vue features while surgically injecting Tune UI/JS/CSS."""
+    if not upstream_bytes or b"function setAutodrive(on)" not in upstream_bytes:
+        return payload_bytes
+    base_bytes = unpatch_earthmap3d_vue_bytes(upstream_bytes)
+    if b"tuneOpen" in base_bytes and b"sendTune" in base_bytes:
+        return base_bytes
+    text = base_bytes.decode("utf-8-sig")
+    crlf = "\r\n" in text
+    norm = text.replace("\r\n", "\n")
+    m_btn = re.search(
+        r'(<button\b[^>]*:class="\{\s*primary:\s*ms\.gps\.autodrive\s*\}"[^>]*>.*?</button>)',
+        norm,
+        re.DOTALL,
+    )
+    m_clear = re.search(r'(\n\s*<button\b[^>]*@click="clearGps"[^>]*>.*?</button>\n\s*</div>)', norm, re.DOTALL)
+    m_css = re.search(r'(\.gps-stack,\s*\.ctx-menu[^{]*\{[^}]*\})', norm)
+    old_state = "ms.value = { ...ms.value, gps: ms.value.gps && { ...ms.value.gps, autodrive: r.autodrive } }"
+    if not (m_btn and m_clear and m_css and "function setAutodrive(on) {" in norm and old_state in norm):
+        return payload_bytes
+    norm = norm[:m_btn.end(1)] + "\n" + _EARTHMAP3D_TUNE_BTN + norm[m_btn.end(1):]
+    m_clear = re.search(r'(\n\s*<button\b[^>]*@click="clearGps"[^>]*>.*?</button>\n\s*</div>)', norm, re.DOTALL)
+    norm = norm[:m_clear.end(1)] + "\n" + _EARTHMAP3D_TUNE_PANEL + norm[m_clear.end(1):]
+    idx_js = norm.find("function setAutodrive(on) {")
+    norm = norm[:idx_js] + _EARTHMAP3D_TUNE_JS + norm[idx_js:]
+    norm = norm.replace(
+        old_state,
+        "ms.value = { ...ms.value, gps: ms.value.gps && { ...ms.value.gps, autodrive: r.autodrive, autodriveMode: r.autodriveMode, tune: r.tune || (ms.value.gps && ms.value.gps.tune) } }",
+        1,
+    )
+    m_css = re.search(r'(\.gps-stack,\s*\.ctx-menu[^{]*\{[^}]*\})', norm)
+    norm = norm[:m_css.end(1)] + "\n" + _EARTHMAP_TUNE_CSS + norm[m_css.end(1):]
+    if crlf:
+        norm = norm.replace("\n", "\r\n")
+    return norm.encode("utf-8")
+
+
 def _extract_fast_min_version_from_code(fast_co):
     found = []
     pending_ints = []
@@ -498,6 +892,10 @@ def _patched_mod_bytes(rel_path, raw_bytes, upstream_bytes=None, patch_tier=TIER
         return base
     if rel_path == MOD_SETTINGS_LUA and upstream_bytes is not None:
         raw_bytes = patch_settings_lua_bytes(upstream_bytes, raw_bytes)
+    elif rel_path == MOD_EARTHMAP_VUE and upstream_bytes is not None:
+        raw_bytes = patch_earthmap_vue_bytes(upstream_bytes, raw_bytes)
+    elif rel_path == MOD_EARTHMAP3D_VUE and upstream_bytes is not None:
+        raw_bytes = patch_earthmap3d_vue_bytes(upstream_bytes, raw_bytes)
     raw_bytes = _strip_existing_taf_marker_lines(raw_bytes)
     if rel_path == MOD_MARKER_FILE and MARKER.encode("ascii") not in raw_bytes:
         sep = b"" if raw_bytes.endswith(b"\n") else b"\n"
@@ -1120,9 +1518,7 @@ def _strip_taf_from_carchive_bytes(current_exe_bytes, backup_exe_bytes=None):
                 new_toc.extend(ENTRY.pack(n, out_pos, be[2], be[3], be[4], be[5]) + namebytes)
             else:
                 cur_mod = _read_entry_bytes(current_exe_bytes, c_start, (n, pos, length, raw, comp, kind, namebytes, name))
-                cleaned_mod = _strip_existing_taf_marker_lines(cur_mod)
-                if rel == MOD_SETTINGS_LUA:
-                    cleaned_mod = unpatch_settings_lua_bytes(cleaned_mod)
+                cleaned_mod = _unpatch_taf_mod_bytes(rel, cur_mod)
                 chunk = zlib.compress(cleaned_mod, 6) if comp else cleaned_mod
                 new_body.extend(chunk)
                 new_toc.extend(ENTRY.pack(n, out_pos, len(chunk), len(cleaned_mod), comp, kind) + namebytes)
@@ -1213,6 +1609,18 @@ def _exe_matches_desired_install(exe_bytes, payload_dir, apply_fixes, enable_rep
             if rel == MOD_SETTINGS_LUA:
                 if b"M.SCHEMA" in actual and (b"M.ORDER" in actual or b"EXPERIMENTAL_ORDER" in actual):
                     if b"function M.autodriveTune" not in actual:
+                        return False, ""
+                elif actual != src.read_bytes():
+                    return False, ""
+            elif rel == MOD_EARTHMAP_VUE:
+                if b"function setAutodrive(on)" in actual:
+                    if b"TAF_TUNE_BTN_START" not in actual or b"tuneOpen" not in actual or b"sendTune" not in actual:
+                        return False, ""
+                elif actual != src.read_bytes():
+                    return False, ""
+            elif rel == MOD_EARTHMAP3D_VUE:
+                if b"function setAutodrive(on)" in actual:
+                    if b"TAF_TUNE3D_BTN_START" not in actual or b"tuneOpen" not in actual or b"sendTune" not in actual:
                         return False, ""
                 elif actual != src.read_bytes():
                     return False, ""
@@ -2279,9 +2687,115 @@ def _resolve_target_path(target):
     raise PatchError(f"Target not found: {target_path}")
 
 
-def _patch_client_mod_zip_bytes(orig_zip_bytes, payload_dir, apply_fixes=True, enable_reporter=False, patch_tier=TIER_FULL_SOLVER):
+def _mod_zip_has_sibling(zip_bytes):
+    """Return True when beamng_earth.zip contains Bridge, Rail & Tunnel Fixes entries."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = {zi.filename.replace("\\", "/"): zi.filename for zi in zf.infolist()}
+            for prefix in ("", "mod/beamng_earth/"):
+                if f"{prefix}lua/ge/extensions/beamngEarth/bugreport.lua" in names:
+                    return True
+                roads_k = names.get(f"{prefix}lua/ge/extensions/beamngEarth/roads.lua")
+                if roads_k:
+                    rb = zf.read(roads_k)
+                    if (
+                        b"EARTH_BRIDGE_RAIL_FIXES_" in rb
+                        or b"_brfInstallTerHoleKeep" in rb
+                        or (b"local function hasRailCol" in rb and b"M.COLLIDE_LEAD_S = 22" in rb)
+                    ):
+                        return True
+                act_k = names.get(f"{prefix}lua/ge/extensions/core/input/actions/beamngEarth.json")
+                if act_k and b"beamngEarth_quickBridgeRailReport" in zf.read(act_k):
+                    return True
+                ms_k = names.get(f"{prefix}scripts/beamng_earth/modScript.lua")
+                if ms_k and b"beamngEarth_bugreport" in zf.read(ms_k):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _unpatch_client_mod_zip_bytes(cur_zip_bytes, backup_zip_bytes=None):
+    """Remove only Traffic & AutoDrive Fixes entries from beamng_earth.zip, preserving sibling add-ons."""
+    with zipfile.ZipFile(io.BytesIO(cur_zip_bytes), "r") as zin:
+        orig_infos = zin.infolist()
+        orig_map = {zi.filename.replace("\\", "/"): zin.read(zi.filename) for zi in orig_infos}
+
+    backup_map = {}
+    if backup_zip_bytes:
+        try:
+            with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as zbak:
+                backup_map = {zi.filename.replace("\\", "/"): zbak.read(zi.filename) for zi in zbak.infolist()}
+        except Exception:
+            backup_map = {}
+
+    prefix = ""
+    if any(k.startswith("lua/ge/extensions/beamngEarth/") for k in orig_map):
+        prefix = ""
+    elif any(k.startswith("mod/beamng_earth/lua/") for k in orig_map):
+        prefix = "mod/beamng_earth/"
+
+    replacements = {}
+    for rel in MOD_FILES:
+        short = rel.removeprefix("mod/beamng_earth/")
+        zkey = prefix + short
+        if zkey not in orig_map:
+            continue
+        cur_b = orig_map[zkey]
+        if rel in (MOD_SETTINGS_LUA, MOD_EARTHMAP_VUE, MOD_EARTHMAP3D_VUE):
+            cleaned = _unpatch_taf_mod_bytes(rel, cur_b)
+        elif zkey in backup_map:
+            cleaned = backup_map[zkey]
+        else:
+            cleaned = _unpatch_taf_mod_bytes(rel, cur_b)
+        if cleaned != cur_b:
+            replacements[zkey] = cleaned
+
+    tr_key = prefix + MOD_TRAFFICREPORT_LUA.removeprefix("mod/beamng_earth/")
+    drop_keys = {tr_key}
+    for rel, unpatch_fn in (
+        (MOD_ACTIONS_JSON, unpatch_actions_json_bytes),
+        (MOD_KEYMAP_JSON, unpatch_keymap_json_bytes),
+        (MOD_SCRIPT_LUA, unpatch_modscript_bytes),
+    ):
+        zkey = prefix + rel.removeprefix("mod/beamng_earth/")
+        if zkey in orig_map:
+            cur_b = orig_map[zkey]
+            cleaned = unpatch_fn(cur_b)
+            if cleaned != cur_b:
+                replacements[zkey] = cleaned
+
+    if not replacements and tr_key not in orig_map:
+        return cur_zip_bytes
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(cur_zip_bytes), "r") as zin:
+        with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for zi in zin.infolist():
+                norm_name = zi.filename.replace("\\", "/")
+                if norm_name in drop_keys:
+                    continue
+                if norm_name in replacements:
+                    new_zi = zipfile.ZipInfo(zi.filename, date_time=zi.date_time)
+                    new_zi.compress_type = zipfile.ZIP_DEFLATED
+                    new_zi.external_attr = zi.external_attr
+                    zout.writestr(new_zi, replacements[norm_name])
+                else:
+                    zout.writestr(zi, zin.read(zi.filename))
+    return out_buf.getvalue()
+
+
+def _patch_client_mod_zip_bytes(
+    orig_zip_bytes,
+    payload_dir,
+    apply_fixes=True,
+    enable_reporter=False,
+    patch_tier=TIER_FULL_SOLVER,
+    pristine_mod_files=None,
+):
     """Rewrite mod/beamng_earth entries inside a BeamNG.drive client mod .zip cleanly."""
     payload_root = Path(payload_dir)
+    pristine_map = pristine_mod_files or {}
     with zipfile.ZipFile(io.BytesIO(orig_zip_bytes), "r") as zin:
         orig_infos = zin.infolist()
         orig_map = {zi.filename.replace("\\", "/"): zin.read(zi.filename) for zi in orig_infos}
@@ -2293,6 +2807,7 @@ def _patch_client_mod_zip_bytes(orig_zip_bytes, payload_dir, apply_fixes=True, e
         prefix = "mod/beamng_earth/"
 
     replacements = {}
+    drop_keys = set()
     if apply_fixes or enable_reporter:
         target_files = (
             MOD_FILES
@@ -2305,21 +2820,44 @@ def _patch_client_mod_zip_bytes(orig_zip_bytes, payload_dir, apply_fixes=True, e
             src = payload_root / rel
             if not src.is_file():
                 raise PatchError(f"Payload is missing mod file: {rel}")
+            cur_z = orig_map.get(zkey)
+            upstream_z = cur_z
+            if rel in pristine_map and (
+                cur_z is None
+                or (
+                    rel in (MOD_EARTHMAP_VUE, MOD_EARTHMAP3D_VUE)
+                    and _has_taf_mod_changes(rel, cur_z)
+                    and b"TAF_TUNE_BTN_START" not in cur_z
+                    and b"TAF_TUNE3D_BTN_START" not in cur_z
+                )
+            ):
+                upstream_z = pristine_map[rel]
             replacements[zkey] = _patched_mod_bytes(
-                rel, src.read_bytes(), upstream_bytes=orig_map.get(zkey), patch_tier=patch_tier
+                rel, src.read_bytes(), upstream_bytes=upstream_z, patch_tier=patch_tier
             )
 
+    act_key = prefix + MOD_ACTIONS_JSON.removeprefix("mod/beamng_earth/")
+    km_key = prefix + MOD_KEYMAP_JSON.removeprefix("mod/beamng_earth/")
+    ms_key = prefix + MOD_SCRIPT_LUA.removeprefix("mod/beamng_earth/")
+    tr_key = prefix + MOD_TRAFFICREPORT_LUA.removeprefix("mod/beamng_earth/")
     if enable_reporter:
-        act_key = prefix + MOD_ACTIONS_JSON.removeprefix("mod/beamng_earth/")
-        km_key = prefix + MOD_KEYMAP_JSON.removeprefix("mod/beamng_earth/")
-        ms_key = prefix + MOD_SCRIPT_LUA.removeprefix("mod/beamng_earth/")
-        tr_key = prefix + MOD_TRAFFICREPORT_LUA.removeprefix("mod/beamng_earth/")
         tr_src = payload_root / MOD_TRAFFICREPORT_LUA
         if tr_src.is_file() and act_key in orig_map and km_key in orig_map and ms_key in orig_map:
             replacements[tr_key] = tr_src.read_bytes()
             replacements[act_key] = patch_actions_json_bytes(orig_map[act_key])
             replacements[km_key] = patch_keymap_json_bytes(orig_map[km_key])
             replacements[ms_key] = patch_modscript_bytes(orig_map[ms_key])
+    else:
+        drop_keys.add(tr_key)
+        for zkey, unpatch_fn in (
+            (act_key, unpatch_actions_json_bytes),
+            (km_key, unpatch_keymap_json_bytes),
+            (ms_key, unpatch_modscript_bytes),
+        ):
+            if zkey in orig_map:
+                un_b = unpatch_fn(orig_map[zkey])
+                if un_b != orig_map[zkey]:
+                    replacements[zkey] = un_b
 
     out_buf = io.BytesIO()
     written = set()
@@ -2327,6 +2865,8 @@ def _patch_client_mod_zip_bytes(orig_zip_bytes, payload_dir, apply_fixes=True, e
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for zi in zin.infolist():
                 norm_name = zi.filename.replace("\\", "/")
+                if norm_name in drop_keys:
+                    continue
                 if norm_name in replacements:
                     new_zi = zipfile.ZipInfo(zi.filename, date_time=zi.date_time)
                     new_zi.compress_type = zipfile.ZIP_DEFLATED
@@ -3018,15 +3558,26 @@ def _pid_alive_check(pid):
         return False
 
 
+_LOCK_TLS = threading.local()
+
+
 @contextlib.contextmanager
 def _acquire_patch_lock(resolved_target, timeout_s=60.0, stale_age_s=120.0):
-    target_hash = sha256_bytes(str(resolved_target).encode("utf-8"))[:12]
+    target_hash = sha256_bytes(str(Path(resolved_target).resolve()).encode("utf-8"))[:12]
     lock_path = Path(tempfile.gettempdir()) / f"bne_companion_patch_{target_hash}.lock"
+    key = str(lock_path)
+    held = getattr(_LOCK_TLS, "held", None)
+    if held is None:
+        held = set()
+        _LOCK_TLS.held = held
+    if key in held:
+        yield lock_path
+        return
     deadline = time.monotonic() + timeout_s
     acquired = False
     while time.monotonic() < deadline:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
                 os.write(fd, json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8"))
             finally:
@@ -3038,7 +3589,9 @@ def _acquire_patch_lock(resolved_target, timeout_s=60.0, stale_age_s=120.0):
                 doc = read_json(lock_path, {})
                 ts = float(doc.get("ts") or 0.0)
                 lpid = int(doc.get("pid") or 0)
-                if (ts and (time.time() - ts) > stale_age_s) or (lpid > 0 and lpid != os.getpid() and not _pid_alive_check(lpid)):
+                if (ts and (time.time() - ts) > stale_age_s) or (
+                    lpid > 0 and lpid != os.getpid() and (time.time() - ts) > 1.0 and not _pid_alive_check(lpid)
+                ):
                     lock_path.unlink(missing_ok=True)
                     continue
             except Exception:
@@ -3046,13 +3599,20 @@ def _acquire_patch_lock(resolved_target, timeout_s=60.0, stale_age_s=120.0):
             time.sleep(0.05)
     if not acquired:
         raise PatchError("Timed out waiting for sibling add-on patch lock.")
+    held.add(key)
     try:
         yield lock_path
     finally:
+        held.discard(key)
         try:
-            lock_path.unlink(missing_ok=True)
+            doc = read_json(lock_path, {})
+            if int(doc.get("pid") or 0) == os.getpid():
+                lock_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+_cross_addon_patch_lock = _acquire_patch_lock
 
 
 def prepare(target, config, status, payload_dir=None, operation="install", token="", server_pid=0,
@@ -3199,7 +3759,10 @@ def inspect_target(target):
         info["earthVersion"] = _read_source_version(resolved)
         info["pythonVersion"] = f"{sys.version_info.major}.{sys.version_info.minor}"
         info["pythonMatches"] = True
-        missing_mods = [m for m in REQUIRED_UPSTREAM_MODULES if not (resolved / "server" / f"{m}.py").is_file()]
+        missing_mods = [
+            m for m in REQUIRED_UPSTREAM_MODULES
+            if not (resolved / "server" / f"{m}.py").is_file() and not (resolved / f"{m}.py").is_file()
+        ]
         missing_mod_files = [rel for rel in MOD_FILES if not (resolved / rel).is_file()]
         info["missingModules"] = missing_mods
         info["missingModFiles"] = missing_mod_files
@@ -3720,10 +4283,36 @@ def _sync_unpacked_user_mod_dir(
     apply_fixes=True,
     enable_reporter=False,
     patch_tier=TIER_FULL_SOLVER,
+    pristine_mod_files=None,
 ):
     mod_root = Path(mod_root)
     if not mod_root.is_dir():
         return False
+    with _cross_addon_patch_lock(mod_root):
+        return _sync_unpacked_user_mod_dir_unlocked(
+            mod_root,
+            payload_root,
+            state_root,
+            operation=operation,
+            apply_fixes=apply_fixes,
+            enable_reporter=enable_reporter,
+            patch_tier=patch_tier,
+            pristine_mod_files=pristine_mod_files,
+        )
+
+
+def _sync_unpacked_user_mod_dir_unlocked(
+    mod_root,
+    payload_root,
+    state_root,
+    *,
+    operation="install",
+    apply_fixes=True,
+    enable_reporter=False,
+    patch_tier=TIER_FULL_SOLVER,
+    pristine_mod_files=None,
+):
+    pristine_map = pristine_mod_files or {}
     norm_key = str(mod_root.resolve()).lower() if os.name == "nt" else str(mod_root.resolve())
     dir_id = sha256_bytes(norm_key.encode("utf-8"))[:12]
     bdir = Path(state_root) / "unpacked_mod_backups" / dir_id
@@ -3745,9 +4334,7 @@ def _sync_unpacked_user_mod_dir(
                 dest.unlink(missing_ok=True)
             elif dest.is_file():
                 cur_b = dest.read_bytes()
-                cleaned = _strip_existing_taf_marker_lines(cur_b)
-                if rel == MOD_SETTINGS_LUA:
-                    cleaned = unpatch_settings_lua_bytes(cleaned)
+                cleaned = _unpatch_taf_mod_bytes(rel, cur_b)
                 if cleaned != cur_b:
                     _atomic_write_bytes(dest, cleaned)
 
@@ -3760,24 +4347,39 @@ def _sync_unpacked_user_mod_dir(
             elif full_rel == MOD_ACTIONS_JSON:
                 cur_b = dest.read_bytes()
                 bfile = bdir / short
-                if b"beamngEarth_quickBridgeRailReport" in cur_b or not bfile.is_file():
+                bak_b = bfile.read_bytes() if bfile.is_file() else None
+                if (
+                    b"beamngEarth_quickBridgeRailReport" in cur_b
+                    or bak_b is None
+                    or b"beamngEarth_quickBridgeRailReport" in bak_b
+                ):
                     _atomic_write_bytes(dest, unpatch_actions_json_bytes(cur_b))
                 else:
-                    _atomic_write_bytes(dest, bfile.read_bytes())
+                    _atomic_write_bytes(dest, bak_b)
             elif full_rel == MOD_KEYMAP_JSON:
                 cur_b = dest.read_bytes()
                 bfile = bdir / short
-                if b"beamngEarth_quickBridgeRailReport" in cur_b or not bfile.is_file():
+                bak_b = bfile.read_bytes() if bfile.is_file() else None
+                if (
+                    b"beamngEarth_quickBridgeRailReport" in cur_b
+                    or bak_b is None
+                    or b"beamngEarth_quickBridgeRailReport" in bak_b
+                ):
                     _atomic_write_bytes(dest, unpatch_keymap_json_bytes(cur_b))
                 else:
-                    _atomic_write_bytes(dest, bfile.read_bytes())
+                    _atomic_write_bytes(dest, bak_b)
             elif full_rel == MOD_SCRIPT_LUA:
                 cur_b = dest.read_bytes()
                 bfile = bdir / short
-                if b"beamngEarth_bugreport" in cur_b or not bfile.is_file():
+                bak_b = bfile.read_bytes() if bfile.is_file() else None
+                if (
+                    b"beamngEarth_bugreport" in cur_b
+                    or bak_b is None
+                    or b"beamngEarth_bugreport" in bak_b
+                ):
                     _atomic_write_bytes(dest, unpatch_modscript_bytes(cur_b))
                 else:
-                    _atomic_write_bytes(dest, bfile.read_bytes())
+                    _atomic_write_bytes(dest, bak_b)
 
         if bdir.is_dir():
             shutil.rmtree(bdir, ignore_errors=True)
@@ -3803,16 +4405,25 @@ def _sync_unpacked_user_mod_dir(
         cur_bytes = dest.read_bytes() if dest.is_file() else None
         is_pristine_cur = bool(
             cur_bytes is not None
-            and not _has_taf_marker(cur_bytes)
-            and (rel != MOD_SETTINGS_LUA or b"function M.autodriveTune" not in cur_bytes)
+            and not _has_taf_mod_changes(rel, cur_bytes)
         )
+        pristine_b = pristine_map.get(rel)
+        bak_bytes = bfile.read_bytes() if bfile.is_file() else None
+        bak_stale = bool(bak_bytes is not None and _has_taf_mod_changes(rel, bak_bytes))
         if is_pristine_cur:
             _atomic_write_bytes(bfile, cur_bytes)
             atomic_json(meta_file, {"rel": short, "existed": True, "originalSha": sha256_bytes(cur_bytes)})
+            bak_bytes = cur_bytes
+            bak_stale = False
+        elif pristine_b is not None and (bak_bytes is None or bak_stale):
+            _atomic_write_bytes(bfile, pristine_b)
+            atomic_json(meta_file, {"rel": short, "existed": True, "originalSha": sha256_bytes(pristine_b)})
+            bak_bytes = pristine_b
+            bak_stale = False
         elif not meta_file.is_file():
             atomic_json(meta_file, {"rel": short, "existed": dest.is_file(), "originalSha": ""})
 
-        upstream_b = bfile.read_bytes() if bfile.is_file() else cur_bytes
+        upstream_b = bak_bytes if (bak_bytes is not None and not bak_stale) else (pristine_b if pristine_b is not None else cur_bytes)
         patched_b = _patched_mod_bytes(rel, src.read_bytes(), upstream_bytes=upstream_b, patch_tier=patch_tier)
         if cur_bytes != patched_b:
             _atomic_write_bytes(dest, patched_b)
@@ -3832,19 +4443,19 @@ def _sync_unpacked_user_mod_dir(
             cur_b = dest.read_bytes()
             if full_rel == MOD_ACTIONS_JSON:
                 clean_b = unpatch_actions_json_bytes(cur_b)
-                if not bfile.is_file():
+                if not bfile.is_file() and b"beamngEarth_quickBridgeRailReport" not in clean_b:
                     _atomic_write_bytes(bfile, clean_b)
                     atomic_json(meta_file, {"rel": short, "existed": True, "originalSha": sha256_bytes(clean_b)})
                 _atomic_write_bytes(dest, patch_actions_json_bytes(cur_b))
             elif full_rel == MOD_KEYMAP_JSON:
                 clean_b = unpatch_keymap_json_bytes(cur_b)
-                if not bfile.is_file():
+                if not bfile.is_file() and b"beamngEarth_quickBridgeRailReport" not in clean_b:
                     _atomic_write_bytes(bfile, clean_b)
                     atomic_json(meta_file, {"rel": short, "existed": True, "originalSha": sha256_bytes(clean_b)})
                 _atomic_write_bytes(dest, patch_keymap_json_bytes(cur_b))
             elif full_rel == MOD_SCRIPT_LUA:
                 clean_b = unpatch_modscript_bytes(cur_b)
-                if not bfile.is_file():
+                if not bfile.is_file() and b"beamngEarth_bugreport" not in clean_b:
                     _atomic_write_bytes(bfile, clean_b)
                     atomic_json(meta_file, {"rel": short, "existed": True, "originalSha": sha256_bytes(clean_b)})
                 _atomic_write_bytes(dest, patch_modscript_bytes(cur_b))
@@ -3875,11 +4486,16 @@ def sync_discovered_user_mods(
     apply_fixes=True,
     enable_reporter=False,
     patch_tier=TIER_FULL_SOLVER,
+    target=None,
+    pristine_mod_files=None,
 ):
     """Sync or restore BOTH <user_dir>/mods/unpacked/beamng_earth/ and <user_dir>/mods/beamng_earth.zip."""
     payload_root = Path(payload_dir) if payload_dir else None
     state_root = Path(state_root)
     udirs = list(user_dirs) if user_dirs is not None else discover_user_dirs()
+    pristine_map = dict(pristine_mod_files) if pristine_mod_files else (
+        extract_pristine_mod_files_from_target(target) if target is not None else {}
+    )
     synced = []
     for udir in udirs:
         udir = Path(udir)
@@ -3893,58 +4509,73 @@ def sync_discovered_user_mods(
                 apply_fixes=apply_fixes,
                 enable_reporter=enable_reporter,
                 patch_tier=patch_tier,
+                pristine_mod_files=pristine_map,
             ):
                 synced.append(str(unpacked_root))
 
         mod_zip = udir / "mods" / "beamng_earth.zip"
         if not mod_zip.is_file():
             continue
-        dir_id = sha256_bytes(str(mod_zip.resolve()).encode("utf-8"))[:12]
-        bdir = state_root / "zip_mod_backups" / dir_id
-        bfile = bdir / "beamng_earth.zip.original"
-        meta_file = bdir / "meta.json"
-        if operation == "restore":
-            meta = read_json(meta_file, {})
-            if bfile.is_file() and meta.get("originalSha") and sha256_file(bfile) == meta["originalSha"]:
-                tmp_z = mod_zip.with_name(f"{mod_zip.name}.{uuid.uuid4().hex}.tmp")
-                shutil.copy2(bfile, tmp_z)
-                os.replace(tmp_z, mod_zip)
-                shutil.rmtree(bdir, ignore_errors=True)
-                synced.append(str(mod_zip))
-            continue
+        with _cross_addon_patch_lock(mod_zip):
+            dir_id = sha256_bytes(str(mod_zip.resolve()).encode("utf-8"))[:12]
+            bdir = state_root / "zip_mod_backups" / dir_id
+            bfile = bdir / "beamng_earth.zip.original"
+            meta_file = bdir / "meta.json"
+            cur_bytes = mod_zip.read_bytes()
+            has_sibling = _mod_zip_has_sibling(cur_bytes)
+            if operation == "restore" or (not apply_fixes and not enable_reporter):
+                meta = read_json(meta_file, {})
+                if (
+                    not has_sibling
+                    and bfile.is_file()
+                    and meta.get("originalSha")
+                    and sha256_file(bfile) == meta["originalSha"]
+                ):
+                    _atomic_write_bytes(mod_zip, bfile.read_bytes())
+                    shutil.rmtree(bdir, ignore_errors=True)
+                    synced.append(str(mod_zip))
+                else:
+                    bak_bytes = bfile.read_bytes() if bfile.is_file() else None
+                    un_zip = _unpatch_client_mod_zip_bytes(cur_bytes, backup_zip_bytes=bak_bytes)
+                    if un_zip != cur_bytes:
+                        _atomic_write_bytes(mod_zip, un_zip)
+                    if bdir.is_dir():
+                        shutil.rmtree(bdir, ignore_errors=True)
+                    synced.append(str(mod_zip))
+                continue
 
-        if payload_root is None:
-            continue
-        cur_bytes = mod_zip.read_bytes()
-        try:
-            with zipfile.ZipFile(io.BytesIO(cur_bytes), "r") as zchk:
-                names = {n.replace("\\", "/"): n for n in zchk.namelist()}
-                gk = names.get(MOD_MARKER_FILE.removeprefix("mod/beamng_earth/")) or names.get(MOD_MARKER_FILE)
-                already_ours = bool(gk and _has_taf_marker(zchk.read(gk)))
-        except Exception:
-            continue
+            if payload_root is None:
+                continue
+            try:
+                with zipfile.ZipFile(io.BytesIO(cur_bytes), "r") as zchk:
+                    names = {n.replace("\\", "/"): n for n in zchk.namelist()}
+                    gk = names.get(MOD_MARKER_FILE.removeprefix("mod/beamng_earth/")) or names.get(MOD_MARKER_FILE)
+                    already_ours = bool(gk and _has_taf_marker(zchk.read(gk)))
+            except Exception:
+                continue
 
-        if not already_ours:
-            bdir.mkdir(parents=True, exist_ok=True)
-            bfile.write_bytes(cur_bytes)
-            atomic_json(meta_file, {"originalSha": sha256_bytes(cur_bytes), "modZip": str(mod_zip)})
-            base_bytes = cur_bytes
-        elif bfile.is_file():
-            base_bytes = bfile.read_bytes()
-        else:
-            base_bytes = cur_bytes
+            if not already_ours and not has_sibling:
+                bdir.mkdir(parents=True, exist_ok=True)
+                bfile.write_bytes(cur_bytes)
+                atomic_json(meta_file, {"originalSha": sha256_bytes(cur_bytes), "modZip": str(mod_zip)})
+                base_bytes = cur_bytes
+            elif has_sibling:
+                base_bytes = cur_bytes
+            elif bfile.is_file():
+                base_bytes = bfile.read_bytes()
+            else:
+                base_bytes = cur_bytes
 
-        patched_zip = _patch_client_mod_zip_bytes(
-            base_bytes,
-            payload_root,
-            apply_fixes=apply_fixes,
-            enable_reporter=enable_reporter,
-            patch_tier=patch_tier,
-        )
-        tmp_z = mod_zip.with_name(f"{mod_zip.name}.{uuid.uuid4().hex}.tmp")
-        tmp_z.write_bytes(patched_zip)
-        os.replace(tmp_z, mod_zip)
-        synced.append(str(mod_zip))
+            patched_zip = _patch_client_mod_zip_bytes(
+                base_bytes,
+                payload_root,
+                apply_fixes=apply_fixes,
+                enable_reporter=enable_reporter,
+                patch_tier=patch_tier,
+                pristine_mod_files=pristine_map,
+            )
+            _atomic_write_bytes(mod_zip, patched_zip)
+            synced.append(str(mod_zip))
     return synced
 
 

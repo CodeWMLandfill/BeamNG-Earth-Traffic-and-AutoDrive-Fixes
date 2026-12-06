@@ -36,12 +36,12 @@ M.CLEAR_AHEAD_M = 70
 M.JUNCTION_M = 120
 M.SHIFT_S = 2.5         -- the move over takes this long at the car's speed (ai.laneChange's distance), at least SHIFT_MIN_M
 M.SHIFT_MIN_M = 30
-M.PAST_M = 15
+M.PAST_M = 22
 M.COOLDOWN_S = 8
 M.GIVE_UP_S = 25
 M.RETURN_COOLDOWN_S = 6.0  -- no lane change back until this long after the last shift
 M.RETURN_HELD_S = 2.5      -- sit in the empty passing lane this long, then move back out
-M.RETURN_BACK_M = 22
+M.RETURN_BACK_M = 32
 M.RETURN_AHEAD_M = 65
 M.RETURN_SLOW_AHEAD_M = 75 -- a slower vehicle this far ahead in the travel lane keeps us over
 
@@ -113,10 +113,13 @@ function M.playerHoldS(speedMph, aggression)
   return 2.0
 end
 
-function M.holdSeconds(wreck, race, playerPass, speedMph, aggression)
+function M.holdSeconds(wreck, race, playerPass, speedMph, aggression, gap, close)
   if wreck then return M.WRECK_HELD_S end
   if race then return M.RACE_HELD_S end
-  if playerPass then return M.playerHoldS(speedMph, aggression) end
+  if playerPass then
+    if (tonumber(close) or 0) >= 12 and (tonumber(gap) or math.huge) <= 95 then return 0.35 end
+    return M.playerHoldS(speedMph, aggression)
+  end
   return M.HELD_S
 end
 
@@ -138,23 +141,30 @@ end
 -- A vehicle slower than WRECK_SPEED_MS counts as a stopped obstacle even when the passer has crawled under MIN_MS.
 function M.isHeld(v, limit, gap, leadV, race)
   if not v or not limit or not gap or not leadV then return false end
-  local look = race and M.RACE_LOOK_M or M.LOOK_M
-  if leadV < M.WRECK_SPEED_MS and gap <= look and v >= 0.5 then return true end
+  local close = math.max(0, v - leadV)
+  local look = race and math.max(M.RACE_LOOK_M, close * 4.5) or math.max(M.LOOK_M, close * 4.2)
+  if leadV < M.WRECK_SPEED_MS and gap <= look and v >= 0 then return true end
   if race then
-    local close = math.max(0, v - leadV)
-    return gap <= math.max(M.RACE_LOOK_M, close * 4.5) and v >= M.MIN_MS * 0.5 and (leadV < v + 2.5 or leadV < limit * 1.15)
+    return gap <= look and v >= M.MIN_MS * 0.5 and (leadV < v + 2.5 or leadV < limit * 1.15)
   end
-  return gap <= M.LOOK_M and v >= M.MIN_MS * 0.5 and leadV < limit * M.HELD_SHARE and leadV < v + 1.5
+  return gap <= look and v >= M.MIN_MS * 0.5 and leadV < limit * M.HELD_SHARE and leadV < v + 1.5
 end
 
 -- Pure: others [{ahead = m along the car, side = m right of it, v = m/s}]: is the band [lat - tol, lat + tol] sideways
 -- (relative to the car) clear from back m behind to ahead m ahead? A car closing fast from behind needs more room.
 function M.laneClear(others, shift, back, ahead, v)
+  local latTol = math.max(M.LANE_TOL_M, 2.05)
+  local shiftAbs = math.abs(shift or 0)
   for _, o in ipairs(others) do
-    if math.abs((o.side or 0) - shift) < M.LANE_TOL_M then
+    local os = o.side or 0
+    local inTarget = math.abs(os - shift) < latTol
+    -- Block vehicles straddling the swept lane-change corridor without blocking a centered lead car ahead.
+    local inSweep = os * shift > 0 and math.abs(os) >= 1.15 and math.abs(os) <= shiftAbs + latTol
+    if inTarget or inSweep then
       local ov = o.v or 0
-      local room = back + math.max(0, ov - (v or 0)) * 3
-      local front = ahead
+      local dvBack = math.max(0, ov - (v or 0))
+      local room = back + dvBack * 4.0 + (dvBack * dvBack) / 14.0
+      local front = ahead + math.max(0, (v or 0) - ov) * 2.5
       -- A crawling car (under MIN_MS, stuck behind a wreck) may tuck in behind traffic that is
       -- already pulling away. Highway speed keeps the full ahead window (a 19 m/s pass still
       -- needs the car 40 m up the next lane to be gone).
@@ -211,7 +221,7 @@ function M.laneChangeCmd(dist, shift, laneW, clampToRoad)
       'if x < -%.2f then x = -%.2f elseif x > %.2f then x = %.2f end; ',
       clampToRoad, clampToRoad, clampToRoad, clampToRoad)
   elseif clampToRoad then
-    cap = 'if n.halfWidth then local lim = math.max(0.5, n.halfWidth - 0.25); if x < -lim then x = -lim elseif x > lim then x = lim end end; '
+    cap = 'if n.halfWidth then local lim = math.max(0.5, n.halfWidth - 1.05); if x < -lim then x = -lim elseif x > lim then x = lim end end; '
   end
   return string.format(
     'ai.laneChange(nil, %.1f, %.2f); local r = ai.getCurrentRoute and ai.getCurrentRoute(); '
@@ -298,7 +308,7 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
       if not road then held[c.id], passing[c.id] = nil, nil return end
       -- the others round it, in its frame
       local others, lead, gap = {}, nil, nil
-      local maxLook = c.race and 160 or 120
+      local maxLook = (c.race or road.limit >= 18) and 220 or 120
       for _, o in ipairs(all) do
         if o ~= c then
           local d = o.p - c.p
@@ -317,14 +327,24 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
         for _, o in ipairs(others) do if o.id == p.lead then l = o end end
         if not l or l.ahead < -M.PAST_M or now - p.at > M.GIVE_UP_S then
           passing[c.id] = nil                 -- past it (or it is gone)
+          if c.id == playerAuto then
+            c.o:queueLuaCommand('if beamngEarth_autodrive and beamngEarth_autodrive.setPassShift then beamngEarth_autodrive.setPassShift(0) end')
+          end
         else
+          local retryWait = (c.id == playerAuto) and 0.6 or 1.8
+          local maxRetries = (c.id == playerAuto) and 4 or 2
           if p.targetK and road.k ~= p.targetK and p.targetK >= 0 and p.targetK < road.n
-             and now - (p.lastCmd or p.at) >= 1.8 and (p.retries or 0) < 2 then
+             and now - (p.lastCmd or p.at) >= retryWait and (p.retries or 0) < maxRetries then
             local corr = (p.targetK - road.k) * road.w
             if M.laneClear(others, corr, M.CLEAR_BACK_M * 0.7, M.CLEAR_AHEAD_M * 0.7, c.v) then
               local dist = math.max(M.SHIFT_MIN_M, c.v * (c.race and 1.8 or M.SHIFT_S))
               local cmd = M.laneChangeCmd(dist, corr, road.w, c.id == playerAuto)
               if cmd then c.o:queueLuaCommand(cmd) end
+              if c.id == playerAuto then
+                c.o:queueLuaCommand(string.format(
+                  'if beamngEarth_autodrive and beamngEarth_autodrive.setPassShift then beamngEarth_autodrive.setPassShift(%.2f, 8.0, %.2f, %.1f) end',
+                  corr, road.w, dist))
+              end
               lastShift[c.id] = now
               p.lastCmd, p.retries = now, (p.retries or 0) + 1
             end
@@ -340,7 +360,8 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
         -- Empty passing lane: after RETURN_HELD_S, move one lane back toward the travel lane.
         if not c.race and road.limit >= 18 and c.v >= M.MIN_MS
             and now - (lastShift[c.id] or -math.huge) >= M.RETURN_COOLDOWN_S
-            and not (nearJunction and nearJunction(c.p.x, c.p.y, M.JUNCTION_M)) then
+            and not (nearJunction and (nearJunction(c.p.x, c.p.y, M.JUNCTION_M)
+              or (c.id == playerAuto and nearJunction(c.p.x + road.dir.x * 110, c.p.y + road.dir.y * 110, 75)))) then
           local backShift = M.returnShift(road.k, road.n, road.w, leftHand, others,
             M.RETURN_BACK_M, M.RETURN_AHEAD_M, c.v)
           if backShift then
@@ -360,7 +381,7 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
       returnSince[c.id] = nil
       held[c.id] = held[c.id] or now
       local waitS = M.holdSeconds(wreck, c.race, playerAuto and c.id == playerAuto and M.playerPass,
-        M.playerSpeedMph, M.playerAggression)
+        M.playerSpeedMph, M.playerAggression, gap, lead and (c.v - lead.v) or 0)
       local coolS = M.COOLDOWN_S
       if wreck then coolS = 2.5
       elseif c.race then coolS = M.RACE_COOLDOWN_S
@@ -371,7 +392,8 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
       -- A stopped car still lined up with the road is a queue (signal, junction), not a wreck to swerve around: it
       -- keeps the junction check. Only a spun / sideways one skips it.
       local spun = wreck and lead.f and math.abs(lead.f:dot(road.dir)) < 0.85
-      if not spun and nearJunction and nearJunction(c.p.x + road.dir.x * 60, c.p.y + road.dir.y * 60,
+      local highwayStopped = wreck and lead.v < 1.2 and road.limit >= 18
+      if not spun and not highwayStopped and nearJunction and nearJunction(c.p.x + road.dir.x * 60, c.p.y + road.dir.y * 60,
           c.race and 50 or M.JUNCTION_M) then
         return
       end
@@ -396,6 +418,11 @@ function M.update(now, carIds, playerAuto, nearJunction, leftHand, controlledFn,
       local cmd = M.laneChangeCmd(dist, shift, road.w, c.id == playerAuto)
       if not cmd then return end
       c.o:queueLuaCommand(cmd)
+      if c.id == playerAuto then
+        c.o:queueLuaCommand(string.format(
+          'if beamngEarth_autodrive and beamngEarth_autodrive.setPassShift then beamngEarth_autodrive.setPassShift(%.2f, 8.0, %.2f, %.1f) end',
+          shift, road.w, dist))
+      end
       passing[c.id] = { lead = lead.id, at = now, lastCmd = now, targetK = targetK, retries = 0 }
       lastPass[c.id], lastShift[c.id], held[c.id], returnSince[c.id] = now, now, nil, nil
       stats.passes = stats.passes + 1

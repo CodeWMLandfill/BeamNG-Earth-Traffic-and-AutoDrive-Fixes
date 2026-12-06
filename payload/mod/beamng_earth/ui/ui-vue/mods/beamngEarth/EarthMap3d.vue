@@ -17,10 +17,10 @@
         <div v-if="results.length" class="search-results">
           <div v-for="(r, i) in results" :key="'r' + i" class="search-result" :class="{ active: i === resultIndex }"
                @mousedown.stop @click="goResult(r)">
-            <span class="result-name">{{ r.saved ? "* " : "" }}{{ r.name }}</span>
+            <span class="result-name">{{ r.saved ? "\u2605 " : "" }}{{ r.name }}</span>
             <span class="result-coords">{{ r.detail || fmt(r.lat, r.lon) }}</span>
           </div>
-          <div class="search-credit">Search: &copy; OpenStreetMap contributors (Nominatim, Photon), Wikipedia, Wikidata</div>
+          <div class="search-credit">Search: \u00a9 OpenStreetMap contributors (Nominatim, Photon), Wikipedia, Wikidata</div>
         </div>
         <div v-if="searchMsg && !results.length" class="search-msg">{{ searchMsg }}</div>
         <div v-else-if="searching && !results.length" class="search-msg">Searching...</div>
@@ -76,7 +76,7 @@
     </div>
 
     <!-- the GPS destination (the 2D map's box) -->
-    <div v-if="ms.gps" class="gps-stack" @mousedown.stop @pointerdown.stop @wheel.stop>
+    <div v-if="ms.gps" class="gps-stack" @mousedown.stop>
       <div class="gps-chip">
         <div class="gps-chip-row">
           <span>GPS: {{ ms.gps.name || fmt(ms.gps.lat, ms.gps.lon) }}</span>
@@ -87,12 +87,15 @@
           <button class="map-btn small" @click="flyTo(ms.gps.lat, ms.gps.lon)">Show</button>
           <button class="map-btn small" :disabled="!!ms.cannotGo || busy" @click="teleportTo(ms.gps.lat, ms.gps.lon, ms.gps.name)">Teleport</button>
           <button class="map-btn small" :class="{ primary: ms.gps.autodrive }" @click="setAutodrive(!ms.gps.autodrive)"
-                  :title="ms.gps.autodrive ? 'Stop driving by itself' : 'The car drives itself along the route using the Tune settings'">
+                  :title="ms.gps.autodrive ? 'Stop driving by itself' : 'The car drives itself along the route (in its lane, at the speed limit)'">
             {{ ms.gps.autodrive ? "Autodrive on" : "Autodrive" }}</button>
+<!-- TAF_TUNE3D_BTN_START -->
           <button class="map-btn small" :class="{ on: tuneOpen }" @click="tuneOpen = !tuneOpen" @mousedown.stop
                   :title="'Autodrive tune: ' + tuneLabel">Tune ({{ tuneLabel }})</button>
+<!-- TAF_TUNE3D_BTN_END -->
           <button class="map-btn small" @click="clearGps">Clear</button>
         </div>
+<!-- TAF_TUNE3D_PANEL_START -->
         <div v-if="tuneOpen" class="tune-panel" @mousedown.stop @pointerdown.stop @wheel.stop>
           <label class="tune-row">
             <span>Speed</span>
@@ -124,6 +127,7 @@
             <button class="map-btn small" @click="applyTunePreset('sport')" @mousedown.stop>Sport</button>
           </div>
         </div>
+<!-- TAF_TUNE3D_PANEL_END -->
       </div>
     </div>
 
@@ -182,7 +186,7 @@ const luaStr = t => JSON.stringify(String(t == null ? "" : t))
 const num = v => (Number.isFinite(Number(v)) ? String(Number(v)) : "nil")
 function fmt(lat, lon) {
   if (lat == null || lon == null) return ""
-  return `${Math.abs(lat).toFixed(4)}${String.fromCharCode(176)} ${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(4)}${String.fromCharCode(176)} ${lon >= 0 ? "E" : "W"}`
+  return `${Math.abs(lat).toFixed(4)}&deg; ${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(4)}&deg; ${lon >= 0 ? "E" : "W"}`
 }
 function typing(on) { engineLua(`if setCEFTyping then setCEFTyping(${on ? "true" : "false"}) end`) }
 function flyTo(lat, lon) {
@@ -264,15 +268,9 @@ const ctx = ref(null)
 const target = ref(null)
 const toast = ref("")
 let toastTimer = null
-const tuneOpen = ref(false)
-const tuneDragging = ref(false)
 function pollMap() {
   engineLua("beamngEarth_settings and beamngEarth_settings.uiMapState and beamngEarth_settings.uiMapState() or nil", r => {
-    if (!r) return
-    if (tuneDragging.value && ms.value.gps && ms.value.gps.tune && r.gps) {
-      r = { ...r, gps: { ...r.gps, tune: ms.value.gps.tune } }
-    }
-    ms.value = r
+    if (r) ms.value = r
   })
 }
 function showToast(t) { toast.value = t; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.value = "" }, 1500) }
@@ -309,6 +307,9 @@ function setGps(lat, lon, name) {
     if (r && r.ok) { ms.value = { ...ms.value, gps: { lat, lon, name, planning: true } }; showToast("GPS destination set") }
   })
 }
+/* TAF_TUNE_JS_START */
+const tuneOpen = ref(false)
+const tuneDragging = ref(false)
 const tune = computed(() => {
   const t = ms.value.gps && ms.value.gps.tune
   return {
@@ -355,16 +356,16 @@ function tuneLua(patch) {
   if (patch.pass != null) bits.push(`pass=${patch.pass ? "true" : "false"}`)
   return bits.length ? `{${bits.join(",")}}` : null
 }
-const TUNE_PRESETS = {
-  calm: { speedMph: 0, aggression: 0.32, pass: true },
-  cruiser: { speedMph: 80, aggression: 0.42, pass: true },
-  sport: { speedMph: 95, aggression: 0.58, pass: true },
-}
 function mergeTune(patch) {
   const gps = ms.value.gps
   if (!gps) return
   const cur = gps.tune || { speedMph: 0, aggression: 0.42, pass: true, awareness: 0.35 }
   ms.value = { ...ms.value, gps: { ...gps, tune: { ...cur, ...patch } } }
+}
+const TUNE_PRESETS = {
+  calm: { speedMph: 0, aggression: 0.32, pass: true },
+  cruiser: { speedMph: 80, aggression: 0.42, pass: true },
+  sport: { speedMph: 95, aggression: 0.58, pass: true },
 }
 function sendTune(patch) {
   const body = tuneLua(patch)
@@ -393,6 +394,7 @@ function onTuneAwareness(e) {
 }
 function onTunePass(pass) { sendTune({ pass: pass === true }) }
 function applyTunePreset(preset) { sendTune({ preset }) }
+/* TAF_TUNE_JS_END */
 function setAutodrive(on) {
   engineLua(`beamngEarth_settings and beamngEarth_settings.uiGpsAutodrive(${on ? "true" : "false"}) or nil`, r => {
     if (!r || !r.ok) return
@@ -452,7 +454,7 @@ function engineLua(script, cb) {
 
 const headingDeg = computed(() => ((st.value.heading || 0) * 180 / Math.PI) % 360)
 const latlon = computed(() => st.value.lat != null
-  ? `${Math.abs(st.value.lat).toFixed(5)}${String.fromCharCode(176)} ${st.value.lat >= 0 ? "N" : "S"}, ${Math.abs(st.value.lon).toFixed(5)}${String.fromCharCode(176)} ${st.value.lon >= 0 ? "E" : "W"}`
+  ? `${Math.abs(st.value.lat).toFixed(5)}&deg; ${st.value.lat >= 0 ? "N" : "S"}, ${Math.abs(st.value.lon).toFixed(5)}&deg; ${st.value.lon >= 0 ? "E" : "W"}`
   : "")
 const height = computed(() => {
   const d = st.value.dist || 0
@@ -749,12 +751,15 @@ onUnmounted(() => {
 .m3-msg { position: absolute; left: 50%; bottom: calc(6.5vh + 48px); transform: translateX(-50%); padding: 7px 14px; color: #fff;
   background: rgba(15, 17, 20, 0.92); border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 6px; }
 .gps-stack, .ctx-menu, .confirm, .map-toast { color: #eee; }
+/* TAF_TUNE_CSS_START */
+.gps-chip-row { flex-wrap: wrap; }
 .tune-panel { display: flex; flex-direction: column; gap: 4px; min-width: 300px; padding: 2px 4px 4px; cursor: default; }
 .tune-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #c8d2dc; }
 .tune-row > span:first-child { width: 108px; flex-shrink: 0; }
 .tune-val { width: 72px; text-align: right; color: #9fd3ff; font-variant-numeric: tabular-nums; }
 .tune-row input[type="range"] { flex: 1; min-width: 90px; accent-color: #e0761c; }
 .tune-presets { display: flex; gap: 4px; }
+/* TAF_TUNE_CSS_END */
 .m3-compass { position: absolute; right: 24px; bottom: calc(6.5vh + 60px); width: 52px; height: 52px; border-radius: 50%; cursor: pointer;
   background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.3); display: flex; align-items: center; justify-content: center; }
 .m3-needle { width: 100%; height: 100%; transition: transform 0.1s linear; overflow: visible; }

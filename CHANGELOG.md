@@ -2,6 +2,15 @@
 
 All notable changes to **BeamNG.Earth - Traffic and AutoDrive fixes** are documented in this file.
 
+## [0.1.5] - 2026-12-06
+
+### Fixed
+- **BeamNG.Earth `1.11.0-beta` / `1.11.1-beta` / `dev.685+` Compatibility:** Replaces whole-file `EarthMap.vue` and `EarthMap3d.vue` swaps with surgical Vue patching that preserves upstream `1.10`/`1.11` features (`airMarkers`, `station.plant`, `uiMapRoute`, and `ms.value` 3D map bindings), restores `1.11` GPS queue/route APIs (`setRoute`, `setQueue`, `stopsRev`, `setStops`), and supports source-tree root `apppaths.py` layouts.
+- **Automatic `v0.1.4` Upgrade Self-Healing:** Detects stale `v0.1.4` whole-file Vue snapshots inside executables, `mods/unpacked/beamng_earth`, `unpacked_mod_backups`, and `mods/beamng_earth.zip`, automatically healing them back to pristine upstream `1.10`/`1.11` UI with surgical Tune controls on install or resync.
+- **Bidirectional Side-by-Side Coexistence with Bridge, Rail & Tunnel Fixes:** Coordinates cross-addon file locks (`bne_companion_patch_<sha256_12>.lock`), preserves sibling Bridge-Rail-Fixes entries during `beamng_earth.zip` and unpacked mod resync/restore in both install/uninstall orders (`BRF -> TAF` and `TAF -> BRF`), and adds surgical fallback unpatching for `EarthMap.vue` and `EarthMap3d.vue`.
+- **AutoDrive Braking, Passing & Self-Recovery Refinements:** Improves forward hazard braking margins, preserves active curve and hazard speed caps across mid-route map rebuilds, refines swept-corridor overtaking and stopped-vehicle passing, and hardens stuck-vehicle reverse self-recovery.
+- **Automated Upstream Compatibility CI:** Adds `.github/workflows/upstream-compat.yml` validating latest upstream beta and `dev.*` releases with CArchive, PYZ, LuaJIT 2.1 syntax, and byte-exact SHA-256 restore checks.
+
 ## [0.1.4] - 2026-11-27
 
 ### Fixed

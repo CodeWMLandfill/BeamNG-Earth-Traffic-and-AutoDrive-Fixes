@@ -822,6 +822,74 @@ local function setRules()
   end
 end
 
+-- An apply whose clipped graph is the one in the game's map already is skipped (the 2026-11-27 mod-compatibility
+-- study): each map.reset fires onNavgraphReloaded to every extension (core_trafficSignals reloads its signals, mods
+-- drop their caches of the graph and plan again) and costs a ~40 ms frame of its own. A new server graph every
+-- ~400 m keeps the nodes of the old one (their names are their map ids, server navgraph.short_ids: the same road point
+-- has the same name in every graph), and a block that moved little keeps its clip: then nothing changed for the AI.
+-- Never skipped: a foreign reset (ours undone), a moved graph (a rebase: every position changed anyway).
+M.SKIP_SAME = true
+local snap = nil        -- the clipped graph in the game's map: M.snapshotNodes of its nodes, its anchor, signals, rules
+
+-- Pure: a light copy of a clipped node table (toNodes' nodes, taken before map.reset makes their links single sided):
+-- each node's position, radius, link count and links (the edge tables themselves, which map.reset keeps).
+function M.snapshotNodes(nodes)
+  local s, n = {}, 0
+  for name, t in pairs(nodes) do
+    local links, nl = {}, 0
+    for other, e in pairs(t.links) do links[other] = e; nl = nl + 1 end
+    s[name] = { t.pos.x, t.pos.y, t.pos.z, t.radius, nl, links }
+    n = n + 1
+  end
+  return { nodes = s, n = n }
+end
+
+local EDGE_FIELDS = { 'drivability', 'oneWay', 'speedLimit', 'inNode', 'outNode', 'inRadius', 'outRadius', 'posted',
+  'rough', 'rumble', 'lanes' }
+
+-- Pure: is the clipped node table `nodes` the snapshot's graph (the same names with the same positions, radii and
+-- edges)? Its counts too: { shared (names in both), moved (of those, changed), added, removed }.
+function M.compareNodes(nodes, s)
+  local shared, moved, added = 0, 0, 0
+  for name, t in pairs(nodes) do
+    local o = s.nodes[name]
+    if not o then added = added + 1
+    else
+      shared = shared + 1
+      local same = t.pos.x == o[1] and t.pos.y == o[2] and t.pos.z == o[3] and t.radius == o[4]
+      if same then
+        local nl = 0
+        for other, e in pairs(t.links) do
+          nl = nl + 1
+          local oe = o[6][other]
+          if not oe then same = false break end
+          if oe ~= e then
+            for _, f in ipairs(EDGE_FIELDS) do if e[f] ~= oe[f] then same = false break end end
+            if not same then break end
+          end
+        end
+        if same and nl ~= o[5] then same = false end
+      end
+      if not same then moved = moved + 1 end
+    end
+  end
+  local removed = s.n - shared
+  return added == 0 and removed == 0 and moved == 0, { shared = shared, moved = moved, added = added, removed = removed }
+end
+
+-- Pure: plain decoded JSON values a and b the same (the graphs' signal lists)?
+function M.sameValue(a, b, depth)
+  if a == b then return true end
+  if type(a) ~= 'table' or type(b) ~= 'table' or (depth or 0) > 6 then return false end
+  for k, v in pairs(a) do if not M.sameValue(v, b[k], (depth or 0) + 1) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+local function rulesKey()
+  return tostring(M.rules.rightHandDrive) .. tostring(M.rules.turnOnRed) .. M.SIGNAL_TYPE
+end
+
 -- pre: toNodes' results built ahead (buildNodes), else made here
 local function apply(b, pre, moved)
   setRules()
@@ -847,6 +915,9 @@ local function apply(b, pre, moved)
   local tG = wall()
   local keep = okG and gps.beforeGraph and gps.beforeGraph(mOld and mOld.nodes) or nil
   stats.gpsMs = wall() - tG
+  local tS = wall()
+  local newSnap = M.SKIP_SAME and M.snapshotNodes(nodes) or nil      -- (before the reset turns its links)
+  stats.snapMs = wall() - tS
   local t0 = wall()
   ours = true
   local ok, err = pcall(map.reset, nodes)
@@ -855,8 +926,13 @@ local function apply(b, pre, moved)
   path.getPathLevelInfo = orig
   if not ok then
     log('E', 'beamngEarth', 'navgraph: map.reset: ' .. tostring(err))
+    snap = nil
     return false
   end
+  if newSnap then
+    newSnap.signals, newSnap.rules = graph.signals, rulesKey()
+  end
+  snap = newSnap
   stats.resetMs = wall() - t0
   local m = map.getMap()
   if persistent and persistent ~= m.nodes then
@@ -879,7 +955,25 @@ local function apply(b, pre, moved)
   stats.applies, stats.lastMs, stats.nodes, stats.edges = stats.applies + 1, wall() - t0, nn, ne
   stats.applyMs = wall() - tN
   stats.cuts = #cl
+  -- (add-ons: the road graph changed, api contentChanged; its box the block's)
+  local api = rawget(_G, 'beamngEarth_api')
+  if api and api._contentChanged then
+    pcall(api._contentChanged, 'graph', b and b[4] and { b[1], b[2], 0, b[3], b[4], 0 } or nil)
+  end
   return true
+end
+
+-- Pure-ish: is the clipped graph pre (toNodes' results) the one in the game's map for anchor aid (snap)? The rules
+-- set for it first (setRules), as an apply would.
+local function sameAsApplied(pre, aid)
+  if not (M.SKIP_SAME and snap and snap.anchor == aid and pre and pre[1]) then return false end
+  setRules()
+  if snap.rules ~= rulesKey() then return false end
+  if snap.signals ~= graph.signals and not M.sameValue(snap.signals, graph.signals) then return false end
+  local tC = wall()
+  local same, counts = M.compareNodes(pre[1], snap)
+  stats.compareMs, stats.compare = wall() - tC, counts
+  return same
 end
 
 -- The vehicle Lua that hands a vehicle the signals (a serialized table). A traffic car keeps the junction it
@@ -1699,9 +1793,13 @@ local function refreshTrafficState(id, t, o, force)
     local wasReset = t.state == 'reset'
     local rcNow = tonumber(t.respawnCount)
     local alreadyRefreshed = rcNow ~= nil and t._bneRefreshedRc == rcNow and not wasReset and not roleDirty
-    if (force or wasReset) and not alreadyRefreshed then
+    local resetRefreshed = wasReset and t._bneResetRc == (rcNow or -1)
+    if (force or (wasReset and not resetRefreshed)) and not alreadyRefreshed then
       if type(t.onRefresh) == 'function' then pcall(t.onRefresh, t) end
       t._bneRefreshedRc = tonumber(t.respawnCount) or rcNow
+      if wasReset then t._bneResetRc = t._bneRefreshedRc or -1 end
+    elseif not wasReset then
+      t._bneResetRc = nil
     end
     if type(t.role) == 'table' and t.role.state ~= nil and t.role.state ~= 'none' then
       roleDirty = true
@@ -1709,7 +1807,8 @@ local function refreshTrafficState(id, t, o, force)
       t.role.state = 'none'
     end
     t.respawnSpeed = nil
-    if t.isAi ~= false and o and type(o.queueLuaCommand) == 'function' and ((force and not alreadyRefreshed) or wasReset or roleDirty) then
+    if t.isAi ~= false and o and type(o.queueLuaCommand) == 'function'
+       and ((force and not alreadyRefreshed) or (wasReset and not resetRefreshed) or roleDirty) then
       pcall(o.queueLuaCommand, o, 'if ai then ai.setMode("traffic"); ai.driveInLane("on"); ai.reset() end')
     end
   end
@@ -2024,7 +2123,7 @@ local function shieldVisibleTraffic(now, b)
   local data = gt.getTrafficData() or {}
   for id, t in pairs(data) do
     local o = getObjectByID(id)
-    if type(t) == 'table' and t.isAi ~= false and o and o:getActive() and not localplayers.controlled(id, o, controlled) then
+    if type(t) == 'table' and t.isAi ~= false and t.state ~= 'reset' and o and o:getActive() and not localplayers.controlled(id, o, controlled) then
       local p = o:getPosition()
       local dx, dy = p.x - cp.x, p.y - cp.y
       local ahead = dx * fx + dy * fy
@@ -2428,6 +2527,79 @@ function M.regionalGroupParams(cc, getSetting)
   return params, region
 end
 
+M.POLICE_GROUP_SIZE = 10
+function M.policeGroupParams(cc, getSetting)
+  local region = M.regionOf(cc)
+  if not region then return nil end
+  local allMods = getSetting and getSetting('trafficAllowMods') and true or false
+  local params = { filters = { Type = { car = 1, truck = 0.6 }, Region = { [region] = 1, default = 1 },
+    ['Config Type'] = { police = 1 } }, country = M.COUNTRY_NAMES[string.upper(cc)] or 'default', maxYear = 0,
+    minPop = 0, allConfigs = true, allMods = allMods, modelPopPower = 1, configPopPower = 1 }
+  if allMods then params.filters.Type.automation = 1 end
+  if params.country ~= 'default' then params.filters.Country = { [params.country] = 100, other = 0.1 } end
+  return params, region
+end
+
+M.REGION_STOP_S = 3.0
+M.REGION_STOP_MS = 0.5
+M.regionPending = false
+local stoppedSince = nil
+
+function M.regionWriteOk(o)
+  return o.first == true or o.loading == true or o.mapOpen == true or (o.stoppedS or 0) >= M.REGION_STOP_S
+end
+
+local function regionMoment(t, first)
+  local o = { first = first }
+  local c = rawget(_G, 'beamngEarth_core')
+  local st = c and c._state and c._state()
+  if st and st.pending ~= nil then o.loading = true end
+  if c and c.groundReady then
+    local ok, ready = pcall(c.groundReady)
+    if ok and ready == false then o.loading = true end
+  end
+  local m3 = rawget(_G, 'beamngEarth_map3d')
+  if m3 and m3.isActive and m3.isActive() then o.mapOpen = true end
+  local veh = getPlayerVehicle and getPlayerVehicle(0)
+  local v = veh and veh.getVelocity and veh:getVelocity()
+  local sp = v and math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) or 0
+  if sp < M.REGION_STOP_MS then
+    stoppedSince = stoppedSince or t
+    o.stoppedS = t - stoppedSince
+  else
+    stoppedSince = nil
+  end
+  return o
+end
+
+local function syncLevelRegion(t)
+  local cc = graph and graph.rules and graph.rules.country
+  if type(cc) ~= 'string' or cc == '' then return false end
+  local st = rawget(_G, 'settings')
+  local get = st and st.getValue and function(k) return st.getValue(k) end or nil
+  local params, region = M.policeGroupParams(cc, get)
+  local li = require('beamngEarth/levelinfo')
+  local due, first = li.regionDue(region, cc, params and params.allMods)
+  local moment = regionMoment(t or os.clock(), first)
+  if not due then M.regionPending = false return false end
+  if not M.regionWriteOk(moment) then M.regionPending = true return false end
+  M.regionPending = false
+  local make = params and function()
+    if not core_multiSpawn and extensions and extensions.load then pcall(extensions.load, 'core_multiSpawn') end
+    if not (core_multiSpawn and core_multiSpawn.createGroup) then return nil end
+    return core_multiSpawn.createGroup(M.POLICE_GROUP_SIZE, params)
+  end or nil
+  local sw = stopwatch.new()
+  local did = li.syncRegion(region, cc, make, params and params.allMods)
+  if did then
+    stats.regionMs = sw()
+    log('I', 'beamngEarth', string.format('level region: %s (%s): info.json and police group written in %.1f ms',
+      tostring(region), tostring(cc), stats.regionMs))
+  end
+  return did
+end
+M._syncLevelRegion = function(t) return syncLevelRegion(t) end
+
 local function regionalGroup()
   local st = rawget(_G, 'settings')
   local cc = graph and graph.rules and graph.rules.country
@@ -2445,6 +2617,7 @@ local function regionalGroup()
 end
 
 local function setupTraffic(gt, c)
+  pcall(syncLevelRegion, os.clock())
   local okG, group = pcall(regionalGroup)
   local ok, err = pcall(gt.setupTraffic, c.trafficAmount ~= 0 and c.trafficAmount or -1,
     { police = c.police, vehGroup = okG and group or nil })
@@ -2464,8 +2637,10 @@ end
 M.REGION_CHECK_S = 2.0
 local regionCheckAt = 0
 local function checkRegion(t)
-  if t < regionCheckAt or not started or not M.trafficRegionKey then return end
+  if t < regionCheckAt then return end
   regionCheckAt = t + M.REGION_CHECK_S
+  pcall(syncLevelRegion, t)
+  if not started or not M.trafficRegionKey then return end
   local want = M.regionOf(graph and graph.rules and graph.rules.country) or 'none'
   if want == M.trafficRegionKey then return end
   local c = M.choice
@@ -2629,7 +2804,52 @@ function M.transform(xf, anchorId)
       lines[i] = { x1, y1, x2, y2, l[5] }
     end
   end
-  graph = { anchor = anchorId, serial = graph.serial, nodes = nodes, edges = graph.edges, signals = graph.signals,
+  local function rotXY(dx, dy)
+    if xf.rotate then
+      local rx, ry = xf:rotate(dx, dy, 0)
+      return rx, ry
+    end
+    local x0, y0 = xf:apply(0, 0, 0)
+    local x1, y1 = xf:apply(dx, dy, 0)
+    return x1 - x0, y1 - y0
+  end
+  local signals
+  if graph.signals then
+    signals = {}
+    for si, j in ipairs(graph.signals) do
+      local nj = {}
+      for k, v in pairs(j) do nj[k] = v end
+      if type(j.app) == 'table' then
+        local apps = {}
+        for ai, a in ipairs(j.app) do
+          local na = {}
+          for k, v in pairs(a) do na[k] = v end
+          na[2], na[3], na[4] = xf:apply(a[2], a[3], a[4] or 0)
+          if a[5] and a[6] then
+            local dx, dy = rotXY(a[5], a[6])
+            local d = math.sqrt(dx * dx + dy * dy)
+            if d > 1e-6 then dx, dy = dx / d, dy / d end
+            na[5], na[6] = dx, dy
+          end
+          if a[8] and a[9] then
+            na[8], na[9], na[10] = xf:apply(a[8], a[9], a[10] or 0)
+            if a[11] ~= nil then
+              local rad = -math.rad(a[11])
+              local hx, hy = rotXY(math.cos(rad), math.sin(rad))
+              if hx * hx + hy * hy > 1e-12 then
+                na[11] = -math.deg(math.atan2(hy, hx))
+              end
+            end
+          end
+          apps[ai] = na
+        end
+        nj.app = apps
+      end
+      signals[si] = nj
+    end
+  end
+  pendingSignals = nil
+  graph = { anchor = anchorId, serial = graph.serial, nodes = nodes, edges = graph.edges, signals = signals,
             rules = graph.rules, lines = lines, trafficProfile = graph.trafficProfile, mph = graph.mph, moved = true }
   dirty, urgent = true, true
   if applied then applied.box = nil end
@@ -3194,11 +3414,20 @@ function M.update(aid, b, gov)
   end
   prep = nil
   lastApply = t
+  local forced = foreign or urgent
   dirty, foreign = false, false
   local moved = urgent
   urgent = false
   local sw = stopwatch.new()
-  local okA = apply(b, pre, moved)
+  local okA
+  if not forced and sameAsApplied(pre, aid) then
+    stats.skips = (stats.skips or 0) + 1
+    cuts = pre[4]
+    okA = true
+  else
+    okA = apply(b, pre, moved)
+    if okA and snap then snap.anchor = aid end
+  end
   if gov and gov.noteFrame then gov:noteFrame(sw()) end
   if okA then
     applied = { anchor = aid, serial = graph.serial, box = b and { b[1], b[2], b[3], b[4] } or {} }
@@ -3245,6 +3474,8 @@ function M.status()
            launches = stats.launches, oncomingRespawns = stats.oncomingRespawns, overtake = overtake.status(),
            resetMs = stats.resetMs, signalsMs = stats.signalsMs, nodesMs = stats.nodesMs, gpsMs = stats.gpsMs,
            applyMs = stats.applyMs, guardMs = stats.guardMs, guardMaxMs = stats.guardMaxMs,
+           skips = stats.skips or 0, compareMs = stats.compareMs, compare = stats.compare, snapMs = stats.snapMs,
+           regionMs = stats.regionMs,
            traffic = gameplay_traffic and gameplay_traffic.getState() or nil, trafficAdaptive = M.trafficStatus() }
 end
 
@@ -3277,6 +3508,8 @@ function M.reset()
   conflictCache = {}
   overtake.reset()
   pendingSignals = nil
+  snap = nil
+  stoppedSince, M.regionPending = nil, false
   stillSince = {}
   hazardSince = {}
   seenAt = {}

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "20261223T202947Z-faf33453",
+  "createdAt": "2026-12-23T20:29:47.902Z",
+  "lat": 0,
+  "lon": 0,
+  "kind": "autodrive",
+  "addonId": "beamng-earth-autodrive-fixes",
+  "sourceMod": "autodrive-fixes",
+  "summary": "Automated post-token-rotation E2E smoke check",
+  "note": "Verifying rotated GITHUB_TOKEN on autodrive route; safe to close.",
+  "addonVersion": "0.7.6"
+}
